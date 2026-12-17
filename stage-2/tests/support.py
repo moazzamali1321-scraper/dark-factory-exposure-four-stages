@@ -36,16 +36,19 @@ def fleet(deployments: int = 3, teams: int = 2) -> dict:
 class Service:
     """The service in a child process, with its own data folder."""
 
-    def __init__(self, env: dict | None = None):
+    def __init__(self, env: dict | None = None, root: pathlib.Path = ROOT):
+        """`root` is the service's folder: this stage's by default."""
         self.folder = tempfile.mkdtemp(prefix="exposure-test-")
         self.port = free_port()
+        self.root = root
         self.env = {**os.environ, "PORT": str(self.port), "DATA_DIR": self.folder,
                     **(env or {})}
         self.process = None
         self.start()
 
     def start(self) -> None:
-        self.process = subprocess.Popen([sys.executable, "-m", "app"], cwd=ROOT, env=self.env,
+        self.process = subprocess.Popen([sys.executable, "-m", "app"], cwd=self.root,
+                                        env=self.env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:

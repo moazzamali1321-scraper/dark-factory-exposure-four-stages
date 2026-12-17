@@ -1,10 +1,10 @@
-"""Compare the planner's quarter loss with the §14 starting policy on sample quarters.
+"""Compare the planner's quarter loss with the Stage 2 starting policy on sample quarters.
 
 Usage (two running services, one started with PLANNER=baseline):
     python tests/measure_planner.py <kickoff>/challenges/exposure/test \
         http://127.0.0.1:8092 http://127.0.0.1:8091 [seed ...]
 
-Uses the kickoff package's stage-1 simulator, `world_1`, and `held.quarter_score`, as the
+Uses the kickoff package's stage-2 simulator, `world_2`, and `held.quarter_score`, as the
 participant guide describes. Nothing here is part of the service.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ def main() -> None:
     folder, baseline_url, service_url, *seeds = sys.argv[1:]
     sys.path.insert(0, folder)
     import held  # pylint: disable=import-outside-toplevel,import-error
-    import world_1 as world  # pylint: disable=import-outside-toplevel,import-error
+    import world_2 as world  # pylint: disable=import-outside-toplevel,import-error
 
     def loss(url: str, seed: int):
         started = time.monotonic()
