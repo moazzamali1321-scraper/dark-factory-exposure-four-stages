@@ -2,7 +2,10 @@
 
 **Track:** `exposure`. Stages completed: **stage 1** (`stage-1/`).
 
-**Team:** _to be completed by the team owner; this file does not name people it was not given._
+**Team:** BotSquad
+**Team Members:**
+- Moazzam Ali
+- Rimsha Arif
 
 The software in `stage-1/` was built by a three-seat factory in one Band Desktop room:
 
