@@ -1,7 +1,9 @@
-"""Strict input validation (spec §3, §4). Every failure is `422 validation_failed`.
+"""Strict input validation (spec §3, §4; stage 2 ecosystems and versions). Every failure is
+`422 validation_failed`.
 
 The validators return normalized copies of request bodies. The same functions check the
 events of an imported document, so an import can never hold what a request could not.
+Versions are checked in their package's ecosystem (`versions.key`).
 """
 from __future__ import annotations
 
@@ -9,9 +11,11 @@ import hashlib
 import json
 import re
 
+from . import versions
 from .errors import invalid
 
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+ECOSYSTEMS = versions.ECOSYSTEMS
+PLAIN = "plain"
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -110,19 +114,21 @@ def package(value, name: str = "package") -> str:
     return value
 
 
-def parse_version(text) -> tuple[int, int, int] | None:
-    """A version as comparable numbers, or None when `text` is not a version (§3)."""
-    if not isinstance(text, str):
-        return None
-    found = VERSION_RE.fullmatch(text)
-    if not found:
-        return None
-    return int(found.group(1)), int(found.group(2)), int(found.group(3))
+def ecosystem(body: dict) -> str:
+    """Stage 2: a body's optional `ecosystem`. Without it the package is in plain; any value
+    that is not one of the four ecosystems (null and "" included) is refused."""
+    if "ecosystem" not in body:
+        return PLAIN
+    value = body["ecosystem"]
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise invalid("ecosystem must be plain, wren, heron or crane")
+    return value
 
 
-def version(value, name: str = "version") -> str:
-    if parse_version(value) is None:
-        raise invalid(f"{name} is not a version")
+def version(value, eco: str = PLAIN, name: str = "version") -> str:
+    """A version of ecosystem `eco`, kept as written."""
+    if versions.key(eco, value) is None:
+        raise invalid(f"{name} is not a {eco} version")
     return value
 
 
@@ -140,7 +146,8 @@ def criticality(value) -> int:
     return integer(value, "criticality", 1, 5)
 
 
-def ranges(value) -> list[dict]:
+def ranges(value, eco: str = PLAIN) -> list[dict]:
+    """Ranges whose bounds are versions of the advisory's ecosystem."""
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_RANGES:
         raise invalid(f"ranges must hold 1 to {MAX_RANGES} ranges")
     out = []
@@ -148,11 +155,11 @@ def ranges(value) -> list[dict]:
         obj(one, ("introduced", "fixed"), what="a range")
         introduced, fixed = one["introduced"], one["fixed"]
         if introduced is not None:
-            version(introduced, "introduced")
+            version(introduced, eco, "introduced")
         if fixed is not None:
-            version(fixed, "fixed")
+            version(fixed, eco, "fixed")
         if introduced is not None and fixed is not None and \
-                not parse_version(introduced) < parse_version(fixed):
+                not versions.key(eco, introduced) < versions.key(eco, fixed):
             raise invalid("a range's introduced must be older than its fixed")
         out.append({"introduced": introduced, "fixed": fixed})
     return out
@@ -194,15 +201,23 @@ def reset_body(body) -> dict:
 
 
 def release_body(body) -> dict:
-    obj(body, ("package", "version", "day"))
-    return {"package": package(body["package"]), "version": version(body["version"]),
-            "day": day(body["day"])}
+    obj(body, ("package", "version", "day"), ("ecosystem",))
+    eco = ecosystem(body)
+    return {"ecosystem": eco, "package": package(body["package"]),
+            "version": version(body["version"], eco), "day": day(body["day"])}
+
+
+def yank_body(body) -> dict:
+    """Stage 2 `POST /yanks`: names a release the way a release does."""
+    return release_body(body)
 
 
 def advisory_body(body) -> dict:
-    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
-    return {"advisory_id": ident(body["advisory_id"], "advisory_id"),
-            "package": package(body["package"]), "ranges": ranges(body["ranges"]),
+    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+        ("ecosystem",))
+    eco = ecosystem(body)
+    return {"advisory_id": ident(body["advisory_id"], "advisory_id"), "ecosystem": eco,
+            "package": package(body["package"]), "ranges": ranges(body["ranges"], eco),
             "severity": integer(body["severity"], "severity", 0, 100),
             "likelihood": integer(body["likelihood"], "likelihood", 0, 1000),
             "day": day(body["day"])}
@@ -219,13 +234,15 @@ def scan_body(body) -> dict:
         raise invalid("packages must be a list")
     running = {}
     for row in body["packages"]:
-        obj(row, ("package", "version"), what="a package")
+        obj(row, ("package", "version"), ("ecosystem",), what="a package")
+        eco = ecosystem(row)
         name = package(row["package"])
-        if name in running:
-            raise invalid(f"package {name!r} is listed twice")
-        running[name] = version(row["version"])
+        if (eco, name) in running:
+            raise invalid(f"package {eco} {name!r} is listed twice")
+        running[(eco, name)] = version(row["version"], eco)
     return {"day": day(body["day"]),
-            "packages": [{"package": p, "version": running[p]} for p in sorted(running)]}
+            "packages": [{"ecosystem": e, "package": p, "version": running[(e, p)]}
+                         for e, p in sorted(running)]}
 
 
 def change_body(body) -> dict:
@@ -256,6 +273,36 @@ def token_body(body) -> dict:
     else:
         out["team_id"] = ident(body["team_id"], "team_id")
     return out
+
+
+def freeze_body(body) -> dict:
+    """Stage 2 `POST /freezes`: `from` at least `day`, `until` at least `from`."""
+    obj(body, ("deployment_id", "from", "until", "day"))
+    deployment_id = ident(body["deployment_id"], "deployment_id")
+    today = day(body["day"])
+    start = integer(body["from"], "from", low=0)
+    end = integer(body["until"], "until", low=0)
+    if start < today:
+        raise invalid("from must be at least day")
+    if end < start:
+        raise invalid("until must be at least from")
+    return {"deployment_id": deployment_id, "from": start, "until": end, "day": today}
+
+
+def digest_form(route: str, body):
+    """What a retry's digest covers (§12): the body as sent, except that `ecosystem` with
+    the value "plain" is dropped from a release, advisory or yank body and from each scan
+    entry. A request a stage-1 client could have sent is therefore hashed exactly as the
+    stage-1 service hashed it, and naming plain is the same body as leaving it out."""
+    def drop(row):
+        if isinstance(row, dict) and row.get("ecosystem") == PLAIN:
+            return {k: v for k, v in row.items() if k != "ecosystem"}
+        return row
+    if route in ("releases", "advisories", "yanks"):
+        return drop(body)
+    if route == "scans" and isinstance(body, dict) and isinstance(body.get("packages"), list):
+        return {**body, "packages": [drop(row) for row in body["packages"]]}
+    return body
 
 
 def plan_body(body) -> dict:

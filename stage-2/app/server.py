@@ -13,6 +13,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import dashboard
 from .errors import ApiError, invalid
 from .service import Request, Service
 
@@ -39,6 +40,9 @@ ROUTES = [
     (re.compile(r"/exposures"), {"GET": "exposures"}, ()),
     (re.compile(r"/summary"), {"GET": "summary"}, ()),
     (re.compile(r"/plans"), {"POST": "plans"}, ()),
+    (re.compile(r"/yanks"), {"POST": "yanks"}, ()),
+    (re.compile(r"/freezes"), {"POST": "freezes"}, ()),
+    (re.compile(r"/dashboard"), {"GET": "dashboard"}, ()),
 ]
 
 
@@ -72,6 +76,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD" and data:
             self.wfile.write(data)
+
+    def _page(self) -> None:
+        """The dashboard: a fixed page with its own security headers (stage 2)."""
+        self.send_response(200)
+        for name, value in dashboard.HEADERS.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(dashboard.PAGE)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(dashboard.PAGE)
 
     def _error(self, error: ApiError, extra: dict | None = None) -> None:
         self._send(error.status, error.body(), extra)
@@ -120,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
         name = methods[method]
         if name == "health":
             self._send(200, {"status": "ok"})
+            return
+        if name == "dashboard":
+            self._page()
             return
         request = Request(method, name, params, parse_qs(parts.query, keep_blank_values=True),
                           self._bearer(), self.headers.get("Idempotency-Key"), raw, body_error)

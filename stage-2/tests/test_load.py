@@ -1,7 +1,9 @@
-"""[R2] Load at the §2 data volume: 50 requests in flight, a worst-case plan among them.
+"""[R2, F2] Load at the §2 data volume: 50 requests in flight, a worst-case plan among them.
 
 The worst-case fleet is built in process with the service's own State, then exported and
-imported. That also measures the import of a full document against its 10 s limit.
+imported. That also measures the import of a full document against its 10 s limit. Its
+packages are spread over the four ecosystems, so the plan exercises shared slots, and the
+slowest of the 50 requests must answer within 0.8 s (Express Reviewer's F2 gate).
 """
 from __future__ import annotations
 
@@ -17,7 +19,18 @@ from support import FEED, OPS, SCANNER, Service
 
 TEAMS, DEPLOYMENTS, PACKAGES, RELEASES_EACH, ADVISORIES_EACH, PER_DEPLOYMENT = \
     20, 300, 100, 30, 6, 30
-LIMIT = 1.0
+LIMIT = 0.8
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+
+
+def spelled(eco: str, minor: int) -> str:
+    """The version 1.<minor> written in an ecosystem's own way."""
+    return {"plain": f"1.{minor}.0", "wren": f"1.{minor}.0", "heron": f"1.{minor}",
+            "crane": f"1.{minor}-1"}[eco]
+
+
+def eco_of(package: str) -> str:
+    return ECOSYSTEMS[int(package.split("-")[1]) % len(ECOSYSTEMS)]
 
 
 def worst_case_document() -> dict:
@@ -30,24 +43,27 @@ def worst_case_document() -> dict:
     events = [reset_event(body)]
     packages = [f"pkg-{i}" for i in range(PACKAGES)]
     for p in packages:
-        events += [{"type": "release", "package": p, "version": f"1.{m}.0", "day": 0}
-                   for m in range(RELEASES_EACH)]
+        events += [{"type": "release", "ecosystem": eco_of(p), "package": p,
+                    "version": spelled(eco_of(p), m), "day": 0} for m in range(RELEASES_EACH)]
     number = 0
     for p in packages:
         for _ in range(ADVISORIES_EACH):
             number += 1
             low = rng.randint(0, 8)
-            events.append({"type": "advisory", "advisory_id": f"A{number}", "package": p,
-                           "ranges": [{"introduced": None, "fixed": f"1.{low + 4}.0"},
-                                      {"introduced": f"1.{low + 9}.0",
-                                       "fixed": f"1.{low + 12}.0"}],
+            eco = eco_of(p)
+            events.append({"type": "advisory", "advisory_id": f"A{number}", "ecosystem": eco,
+                           "package": p,
+                           "ranges": [{"introduced": None, "fixed": spelled(eco, low + 4)},
+                                      {"introduced": spelled(eco, low + 9),
+                                       "fixed": spelled(eco, low + 12)}],
                            "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000),
                            "day": 0})
     for i in range(DEPLOYMENTS):
         running = sorted(rng.sample(packages, PER_DEPLOYMENT))
         events.append({"type": "scan", "deployment_id": f"d{i:03}", "day": 1,
-                       "packages": [{"package": p, "version": f"1.{rng.randint(0, 6)}.0"}
-                                    for p in running]})
+                       "packages": [{"ecosystem": e, "package": p,
+                                     "version": spelled(e, rng.randint(0, 6))}
+                                    for e, p in sorted((eco_of(p), p) for p in running)]})
     for n in range(1, number, 7):
         events.append({"type": "exploited", "advisory_id": f"A{n}", "day": 2})
     state = State.from_reset(events[0])
@@ -86,9 +102,11 @@ class Load(unittest.TestCase):
         calls += [("GET", "/summary", None, OPS)] * 10
         calls += [("GET", f"/deployments/d{i:03}", None, OPS) for i in range(9)]
         calls += [("POST", f"/deployments/d{i:03}/scans", {"day": 2, "packages": [
-            {"package": "pkg-1", "version": "1.20.0"}]}, SCANNER) for i in range(10, 20)]
-        calls += [("POST", "/releases", {"package": "pkg-new", "version": f"1.{i}.0",
-                                         "day": 2}, FEED) for i in range(10)]
+            {"ecosystem": eco_of("pkg-1"), "package": "pkg-1",
+             "version": spelled(eco_of("pkg-1"), 20)}]}, SCANNER) for i in range(10, 20)]
+        calls += [("POST", "/releases", {"ecosystem": "crane", "package": "pkg-new",
+                                         "version": f"1.{i}-1", "day": 2}, FEED)
+                  for i in range(10)]
         self.assertEqual(len(calls), 50)
         barrier = threading.Barrier(len(calls))
         results = [None] * len(calls)

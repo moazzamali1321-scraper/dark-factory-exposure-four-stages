@@ -1,4 +1,4 @@
-"""Contract tests against a running service process: spec §3–§13 and the agreed readings."""
+"""Contract tests against a running service process: spec §3–§13 as carried into stage 2."""
 from __future__ import annotations
 
 import json
@@ -61,8 +61,8 @@ class Validation(ServiceCase):
         self.call("POST", "/deployments/d1/scans", {
             "day": 0, "packages": [{"package": "libz", "version": "1.9.0"}]}, SCANNER)
         plan = self.call("POST", "/plans", {"day": 0, "slots": 1}, OPS)[1]["plan"]
-        self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "package": "libz",
-                                             "version": "1.10.0"}])
+        self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "ecosystem": "plain",
+                                             "package": "libz", "version": "1.10.0"}])
 
     def test_types_fields_and_duplicates(self):
         cases = [{"package": "libz", "version": "1.0.0", "day": True},
@@ -205,7 +205,7 @@ class Exposures(ServiceCase):
     def test_lifecycle_and_fix_by(self):
         self.libz(day=2)
         rows = self.call("GET", "/exposures", token=OPS)[1]["exposures"]
-        self.assertEqual(rows, [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
+        self.assertEqual(rows, [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                  "version": "1.0.0", "opened_day": 2, "fix_by": 32,
                                  "exploited": False, "overdue": False}])
         # a change does not move fix_by; a later day makes it overdue
@@ -314,7 +314,8 @@ class Plans(ServiceCase):
         self.libz()
         plan = self.call("POST", "/plans", {"day": 0, "slots": 3}, OPS)
         self.assertEqual(plan, (201, {"plan": {"day": 0, "slots": 3, "upgrades": [
-            {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]}}))
+            {"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
+             "version": "1.2.0"}]}}))
         self.assertError(self.call("POST", "/plans", {"day": 0, "slots": 3}, OPS), 409,
                          "already_planned")
         for slots in (-1, 1001, "1"):

@@ -1,15 +1,19 @@
-"""The service's state and the rules that change it (spec §1, §3, §5–§11).
+"""The service's state and the rules that change it (spec §1, §3, §5–§11, and stage 2).
 
 State changes only by applying events. A live request, a restart's replay and an import all
 use `State.apply`, so they share every state check. An event is the normalized request,
 with tokens replaced by their hashes and a plan's upgrades included.
+
+A package is its ecosystem and its name together: internally the pair `(ecosystem, name)`.
+Versions compare by their ecosystem's sort key (`versions.key`); two texts with the same key
+are the same version. Records keep each version as the request that gave it wrote it.
 """
 from __future__ import annotations
 
 import bisect
 import hashlib
 
-from . import planner, validate
+from . import planner, validate, versions
 from .errors import ApiError, conflict, invalid, not_found
 
 FIX_BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))   # §9: severity floor, days to fix
@@ -33,15 +37,20 @@ def fix_by(opened_day: int, severity: int) -> int:
 
 
 def inside(at: tuple, parsed_ranges: list) -> bool:
-    """§3: whether version `at` lies inside any of the ranges."""
+    """§3: whether version key `at` lies inside any of the ranges."""
     return any((low is None or at >= low) and (high is None or at < high)
                for low, high in parsed_ranges)
 
 
-def parse_ranges(ranges: list) -> list:
-    return [(None if r["introduced"] is None else validate.parse_version(r["introduced"]),
-             None if r["fixed"] is None else validate.parse_version(r["fixed"]))
+def parse_ranges(eco: str, ranges: list) -> list:
+    return [(None if r["introduced"] is None else versions.key(eco, r["introduced"]),
+             None if r["fixed"] is None else versions.key(eco, r["fixed"]))
             for r in ranges]
+
+
+def named(pkg: tuple) -> dict:
+    """How records name a package: its ecosystem beside its name."""
+    return {"ecosystem": pkg[0], "package": pkg[1]}
 
 
 def stale(day: int, highest: int) -> None:
@@ -56,8 +65,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.day = 0
         self.teams: dict[str, dict] = {}
         self.deployments: dict[str, dict] = {}
-        self.releases: dict[str, set] = {}             # package -> version texts
-        self.versions: dict[str, list] = {}            # package -> sorted [(tuple, text)]
+        self.releases: dict[tuple, dict] = {}          # package -> version key -> release
+        self.versions: dict[tuple, list] = {}          # package -> sorted [(key, text)]
+        self.targets: dict[tuple, list] = {}           # the same, without yanked releases
         self.advisories: dict[str, dict] = {}
         self.advisories_by_package: dict[str, list] = {}
         self.deployments_by_package: dict[str, set] = {}
@@ -68,6 +78,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.option_cache: dict[str, dict] = {}
         self.changes = 0                               # applied events, for read caches
         self._summary = None
+        self.pair_cache = None                         # planner: (changes, day, pairs)
         self.scope_of: dict[str, str] = {}             # current token hash -> caller scope
         self.hash_of: dict[str, str] = {}              # caller scope -> current token hash
         self.ever: set[str] = set()                    # every token hash ever held
@@ -108,7 +119,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             state.deployments[row["deployment_id"]] = {
                 "deployment_id": row["deployment_id"], "team_id": row["team_id"],
                 "criticality": row["criticality"], "windows": list(row["windows"]),
-                "packages": {}, "last_scan_day": None,
+                "packages": {}, "last_scan_day": None, "freezes": [],
                 "history": [(0, row["criticality"], list(row["windows"]))]}
             state.open[row["deployment_id"]] = {}
         return state
@@ -125,29 +136,64 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.changes += 1
         return status, body
 
+    def release_of(self, pkg: tuple, text: str):
+        """The release of `pkg` that is the same version as `text`, or None."""
+        return self.releases.get(pkg, {}).get(versions.key(pkg[0], text))
+
     def _apply_release(self, event: dict):
-        name, text, day = event["package"], event["version"], event["day"]
-        if text in self.releases.get(name, ()):
-            raise conflict("already_released", f"{name} {text} is already released")
-        self.releases.setdefault(name, set()).add(text)
-        self._forget(name)
-        bisect.insort(self.versions.setdefault(name, []), (validate.parse_version(text), text))
-        return 201, {"release": {"package": name, "version": text, "day": day}}
+        pkg, text, day = (event["ecosystem"], event["package"]), event["version"], event["day"]
+        at = versions.key(pkg[0], text)
+        if at in self.releases.get(pkg, {}):
+            raise conflict("already_released", f"{pkg[0]} {pkg[1]} {text} is already released"
+                                                f" (as {self.releases[pkg][at]['version']})")
+        self.releases.setdefault(pkg, {})[at] = {"version": text, "day": day, "yanked": None}
+        self._forget(pkg)
+        bisect.insort(self.versions.setdefault(pkg, []), (at, text))
+        bisect.insort(self.targets.setdefault(pkg, []), (at, text))
+        return 201, {"release": {**named(pkg), "version": text, "day": day}}
+
+    def _apply_yank(self, event: dict):
+        """Stage 2: from the yank on, no plan upgrades to the release."""
+        pkg, day = (event["ecosystem"], event["package"]), event["day"]
+        release = self.release_of(pkg, event["version"])
+        if release is None:
+            raise conflict("unknown_release",
+                           f"{pkg[0]} {pkg[1]} {event['version']} has not been released")
+        if release["yanked"] is not None:
+            raise conflict("already_yanked", f"{pkg[0]} {pkg[1]} {release['version']} is "
+                                             f"already yanked")
+        release["yanked"] = day
+        at = versions.key(pkg[0], release["version"])
+        self.targets[pkg].remove((at, release["version"]))
+        self._forget(pkg)
+        return 200, {"yank": {**named(pkg), "version": release["version"], "day": day}}
+
+    def _apply_freeze(self, event: dict):
+        """Stage 2: the deployment gets no upgrade on any day from `from` to `until`."""
+        deployment = self._deployment(event["deployment_id"])
+        deployment["freezes"].append((event["from"], event["until"]))
+        return 201, {"freeze": {"deployment_id": event["deployment_id"], "from": event["from"],
+                                "until": event["until"], "day": event["day"]}}
+
+    def frozen(self, deployment_id: str, day: int) -> bool:
+        return any(start <= day <= end
+                   for start, end in self.deployments[deployment_id]["freezes"])
 
     def _apply_advisory(self, event: dict):
         advisory_id = event["advisory_id"]
         if advisory_id in self.advisories:
             raise conflict("already_exists", f"advisory {advisory_id} already exists")
-        advisory = {"advisory_id": advisory_id, "package": event["package"],
+        pkg = (event["ecosystem"], event["package"])
+        advisory = {"advisory_id": advisory_id, **named(pkg),
                     "ranges": [dict(r) for r in event["ranges"]],
                     "severity": event["severity"], "likelihood": event["likelihood"],
                     "published_day": event["day"], "exploited_day": None,
-                    "parsed": parse_ranges(event["ranges"])}
+                    "parsed": parse_ranges(pkg[0], event["ranges"])}
         self.advisories[advisory_id] = advisory
-        self.advisories_by_package.setdefault(event["package"], []).append(advisory_id)
-        self._forget(event["package"])
-        for deployment_id in sorted(self.deployments_by_package.get(event["package"], ())):
-            self._reevaluate(deployment_id, {event["package"]}, event["day"])
+        self.advisories_by_package.setdefault(pkg, []).append(advisory_id)
+        self._forget(pkg)
+        for deployment_id in sorted(self.deployments_by_package.get(pkg, ())):
+            self._reevaluate(deployment_id, {pkg}, event["day"])
         return 201, {"advisory": self.advisory_view(advisory_id)}
 
     def _apply_exploited(self, event: dict):
@@ -163,11 +209,11 @@ class State:  # pylint: disable=too-many-instance-attributes
     def _apply_scan(self, event: dict):
         deployment = self._deployment(event["deployment_id"])
         for row in event["packages"]:
-            if row["version"] not in self.releases.get(row["package"], ()):
-                raise conflict("unknown_release",
-                               f"{row['package']} {row['version']} has not been released")
+            if self.release_of((row["ecosystem"], row["package"]), row["version"]) is None:
+                raise conflict("unknown_release", f"{row['ecosystem']} {row['package']} "
+                                                  f"{row['version']} has not been released")
         before = deployment["packages"]
-        after = {row["package"]: row["version"] for row in event["packages"]}
+        after = {(row["ecosystem"], row["package"]): row["version"] for row in event["packages"]}
         for name in before:
             if name not in after:
                 self.deployments_by_package[name].discard(deployment["deployment_id"])
@@ -213,7 +259,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plans[event["day"]] = plan
         return 201, {"plan": plan}
 
-    def _forget(self, package: str) -> None:
+    def _forget(self, package: tuple) -> None:
         """Drop the planner's caches for a package whose releases or advisories changed."""
         self.segments.pop(package, None)
         self.option_cache.pop(package, None)
@@ -231,15 +277,15 @@ class State:  # pylint: disable=too-many-instance-attributes
         (§1 rule 2, §9). An exposure that keeps holding keeps its opened day and fix-by."""
         deployment = self.deployments[deployment_id]
         held = self.open[deployment_id]
-        for name in packages:
-            running = deployment["packages"].get(name)
-            at = None if running is None else validate.parse_version(running)
-            for advisory_id in self.advisories_by_package.get(name, ()):
+        for pkg in packages:
+            running = deployment["packages"].get(pkg)
+            at = None if running is None else versions.key(pkg[0], running)
+            for advisory_id in self.advisories_by_package.get(pkg, ()):
                 advisory = self.advisories[advisory_id]
                 holds = at is not None and inside(at, advisory["parsed"])
                 exposure = held.get(advisory_id)
                 if holds and exposure is None:
-                    held[advisory_id] = {"package": name, "version": running,
+                    held[advisory_id] = {**named(pkg), "version": running,
                                          "opened_day": day,
                                          "fix_by": fix_by(day, advisory["severity"])}
                 elif holds:
@@ -253,7 +299,8 @@ class State:  # pylint: disable=too-many-instance-attributes
     def exposure_view(self, deployment_id: str, advisory_id: str) -> dict:
         exposure = self.open[deployment_id][advisory_id]
         return {"deployment_id": deployment_id, "advisory_id": advisory_id,
-                "package": exposure["package"], "version": exposure["version"],
+                "ecosystem": exposure["ecosystem"], "package": exposure["package"],
+                "version": exposure["version"],
                 "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
                 "exploited": self.advisories[advisory_id]["exploited_day"] is not None,
                 "overdue": self.day > exposure["fix_by"]}
@@ -262,15 +309,19 @@ class State:  # pylint: disable=too-many-instance-attributes
         """Open exposures of `deployment_ids` in (deployment_id, advisory_id) order."""
         return [(d, a) for d in sorted(deployment_ids) for a in sorted(self.open[d])]
 
-    def page(self, deployment_ids, after: tuple | None, limit: int):
-        """(up to `limit` open exposures sorting after `after`, whether more follow). Stops
-        as soon as the page is full instead of listing everything."""
+    def page(self, deployment_ids, after: tuple | None, limit: int, eco: str | None = None):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        """(up to `limit` open exposures sorting after `after`, in ecosystem `eco` if given,
+        whether more follow). Stops as soon as the page is full instead of listing
+        everything."""
         rows = []
         for d in sorted(deployment_ids):
             if after is not None and d < after[0]:
                 continue
-            for a in sorted(self.open[d]):
+            held = self.open[d]
+            for a in sorted(held):
                 if after is not None and (d, a) <= after:
+                    continue
+                if eco is not None and held[a]["ecosystem"] != eco:
                     continue
                 if len(rows) == limit:
                     return rows, True
@@ -306,7 +357,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
                 "criticality": deployment["criticality"],
                 "windows": list(deployment["windows"]),
-                "packages": [{"package": p, "version": deployment["packages"][p]}
+                "packages": [{**named(p), "version": deployment["packages"][p]}
                              for p in sorted(deployment["packages"])],
                 "last_scan_day": deployment["last_scan_day"]}
 
@@ -324,6 +375,10 @@ def check_event_shape(event) -> dict:
     body = {k: v for k, v in event.items() if k != "type"}
     if kind == "release":
         return {"type": kind, **validate.release_body(body)}
+    if kind == "yank":
+        return {"type": kind, **validate.yank_body(body)}
+    if kind == "freeze":
+        return {"type": kind, **validate.freeze_body(body)}
     if kind == "advisory":
         return {"type": kind, **validate.advisory_body(body)}
     if kind == "exploited":
@@ -349,11 +404,13 @@ def check_event_shape(event) -> dict:
             raise invalid("a plan's upgrades must be a list")
         upgrades = []
         for row in body["upgrades"]:
-            validate.obj(row, ("deployment_id", "package", "version"), what="an upgrade")
+            validate.obj(row, ("deployment_id", "ecosystem", "package", "version"),
+                         what="an upgrade")
+            eco = validate.ecosystem(row)
             upgrades.append({"deployment_id": validate.ident(row["deployment_id"],
                                                              "deployment_id"),
-                             "package": validate.package(row["package"]),
-                             "version": validate.version(row["version"])})
+                             "ecosystem": eco, "package": validate.package(row["package"]),
+                             "version": validate.version(row["version"], eco)})
         return {"type": kind, **checked, "upgrades": upgrades}
     raise invalid(f"unknown event type {kind!r}")
 

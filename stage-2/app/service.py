@@ -47,6 +47,8 @@ ROUTES = {
     ("GET", "summary"): ({OPS}, False),
     ("POST", "tokens"): ({OPS}, True),
     ("POST", "plans"): ({OPS}, True),
+    ("POST", "yanks"): ({FEED}, True),
+    ("POST", "freezes"): ({OPS, "team"}, True),
 }
 
 
@@ -107,7 +109,7 @@ class Service:
             return self._read(request, scope)
         command = self._command(request)
         key = validate.idempotency_key(request.key) if keyed else None
-        canon = validate.request_digest(command[1])
+        canon = validate.request_digest(validate.digest_form(request.route, command[1]))
         stored = self.responses.get((scope, key))
         if stored is not None:
             if stored["path"] != request.path or stored["request"] != canon:
@@ -115,6 +117,13 @@ class Service:
                                "this key was used with a different request")
             return stored["status"], stored["body"]
         return self._execute(scope, key, request.path, canon, command[0])
+
+    def _owned(self, scope: str, deployment_id: str) -> None:
+        """A deployment named in a body: unknown, or another team's to a team, is 404."""
+        deployment = self.state.deployments.get(deployment_id)
+        if deployment is None or (scope.startswith("team:") and
+                                  team_scope(deployment["team_id"]) != scope):
+            raise not_found(f"no deployment {deployment_id}")
 
     def _path_ids(self, request: Request, scope: str) -> None:
         if "deployment_id" in request.params:
@@ -150,6 +159,10 @@ class Service:
                 checked["token"]), "day": checked["day"]}, body
         if route == "plans":
             return {"type": "plan", **validate.plan_body(body)}, body
+        if route == "yanks":
+            return {"type": "yank", **validate.yank_body(body)}, body
+        if route == "freezes":
+            return {"type": "freeze", **validate.freeze_body(body)}, body
         raise not_found("no such endpoint")
 
     def _execute(self, scope, key, path, canon, event):
@@ -161,6 +174,9 @@ class Service:
                     raise conflict("already_planned", f"day {event['day']} already has a plan")
                 event = {**event, "upgrades": planner.plan(self.state, event["day"],
                                                            event["slots"])}
+            elif event["type"] == "freeze":
+                stale(event["day"], self.state.day)
+                self._owned(scope, event["deployment_id"])
             status, body = self.state.apply(event)
         except ApiError as error:
             if error.status not in (404, 409):
@@ -192,8 +208,13 @@ class Service:
     def _exposures(self, query: dict, scope: str) -> dict:
         """§9: open exposures in (deployment_id, advisory_id) order, paged."""
         for name, values in query.items():
-            if name in ("deployment_id", "limit", "after") and len(values) != 1:
+            if name in ("deployment_id", "limit", "after", "ecosystem") and len(values) != 1:
                 raise invalid(f"{name} is given more than once")
+        eco = None
+        if "ecosystem" in query:
+            eco = query["ecosystem"][0]
+            if eco not in validate.ECOSYSTEMS:
+                raise invalid("ecosystem must be plain, wren, heron or crane")
         limit = 100
         if "limit" in query:
             text = query["limit"][0]
@@ -213,7 +234,7 @@ class Service:
             if wanted not in visible:
                 raise not_found(f"no deployment {wanted}")
             visible = [wanted]
-        page, more = self.state.page(visible, after, limit)
+        page, more = self.state.page(visible, after, limit, eco)
         return {"exposures": [self.state.exposure_view(d, a) for d, a in page],
                 "has_more": more}
 
