@@ -158,6 +158,8 @@ def _pairs(state, day: int) -> dict:
         if not plannable(state, deployment_id, day):
             continue
         for advisory_id, exposure in state.open[deployment_id].items():
+            if state.accepted_until(deployment_id, advisory_id, day) is not None:
+                continue                        # stage 4: accepted on the plan's day
             pkg = (exposure["ecosystem"], exposure["package"])
             pairs.setdefault((deployment_id, pkg), set()).add(advisory_id)
     found = {pair: frozenset(ids) for pair, ids in sorted(pairs.items())}
@@ -245,8 +247,8 @@ class Values:
                     day, gap)
             net += value
         for a in members:
-            if a in held:
-                continue
+            if a in held or a in state.open[deployment_id]:
+                continue                        # held, or open already and accepted
             value = self.opening.get((a, criticality, gap))
             if value is None:
                 advisory = state.advisories[a]
@@ -281,9 +283,12 @@ class Values:
         found = self.pairs[memo] = (avoided, criticality, gap)
         return found
 
-    def opened(self, opened: frozenset, criticality: int, gap: int) -> float:
+    def opened(self, opened: frozenset, criticality: int, gap: int, open_here: dict) -> float:
+        """The loss of the exposures an upgrade opens: not those open already (accepted)."""
         total = 0.0
         for a in opened:
+            if a in open_here:
+                continue
             value = self.opening.get((a, criticality, gap))
             if value is None:
                 advisory = self.state.advisories[a]
@@ -313,7 +318,8 @@ class Values:
             avoided, criticality, gap = self.pair(deployment_id, held)
             total += sum(map(avoided.__getitem__, choice[0]))
             if choice[1]:
-                total -= self.opened(choice[1], criticality, gap)
+                total -= self.opened(choice[1], criticality, gap,
+                                    self.state.open[deployment_id])
         return total
 
 
@@ -895,7 +901,7 @@ def _horizon(state, pairs: dict, values: Values) -> list:
         for at, text, members, closed, opened in choices:
             gain = sum(map(avoided.__getitem__, closed))
             if opened:
-                gain -= values.opened(opened, criticality, gap)
+                gain -= values.opened(opened, criticality, gap, state.open[deployment_id])
             if best is None or gain > best[0]:
                 best = (gain, at, text, members)
         if best is None or best[0] <= 0:

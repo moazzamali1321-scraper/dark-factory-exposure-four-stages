@@ -252,8 +252,45 @@ def advisory_body(body) -> dict:
 
 
 def exploited_body(body) -> dict:
+    """§7, and stage 4 "Exploits found late": an optional `since`, an integer from 0 to the
+    flag's `day`."""
+    obj(body, ("day",), ("since",))
+    out = {"day": day(body["day"])}
+    if "since" in body:
+        out["since"] = integer(body["since"], "since", 0, out["day"])
+    return out
+
+
+def amendment_body(body, eco: str) -> dict:
+    """Stage 4: `day` and at least one of `ranges` (in the advisory's ecosystem) and
+    `severity`, each as in §7."""
+    obj(body, ("day",), ("ranges", "severity"))
+    if "ranges" not in body and "severity" not in body:
+        raise invalid("an amendment needs ranges or severity")
+    out = {"day": day(body["day"])}
+    if "ranges" in body:
+        out["ranges"] = ranges(body["ranges"], eco)
+    if "severity" in body:
+        out["severity"] = integer(body["severity"], "severity", 0, 100)
+    return out
+
+
+def withdrawal_body(body) -> dict:
+    """Stage 4: a withdrawal carries `day` only."""
     obj(body, ("day",))
     return {"day": day(body["day"])}
+
+
+def acceptance_body(body) -> dict:
+    """Stage 4 `POST /acceptances`: `until` is a day, at least `day`."""
+    obj(body, ("deployment_id", "advisory_id", "until", "day"))
+    out = {"deployment_id": ident(body["deployment_id"], "deployment_id"),
+           "advisory_id": ident(body["advisory_id"], "advisory_id"),
+           "day": day(body["day"])}
+    out["until"] = integer(body["until"], "until", low=0)
+    if out["until"] < out["day"]:
+        raise invalid("until must be at least day")
+    return out
 
 
 def scan_body(body) -> dict:

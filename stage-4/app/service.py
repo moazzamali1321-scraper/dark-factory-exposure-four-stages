@@ -49,6 +49,9 @@ ROUTES = {
     ("POST", "plans"): ({OPS}, True),
     ("POST", "yanks"): ({FEED}, True),
     ("POST", "freezes"): ({OPS, "team"}, True),
+    ("POST", "amendments"): ({FEED}, True),
+    ("POST", "withdrawal"): ({FEED}, True),
+    ("POST", "acceptances"): ({OPS, "team"}, True),
 }
 
 
@@ -73,6 +76,8 @@ class Service:
         for event in events[1:]:
             if event["type"] == "floor":
                 state.apply_floor(event)
+            elif event["type"] == "late_floor":
+                state.apply_late_floor(event)
             else:
                 state.apply(event)
         responses = {(r["scope"], r["key"]): r for r in self.store.responses()}
@@ -166,6 +171,16 @@ class Service:
             return {"type": "yank", **validate.yank_body(body)}, body
         if route == "freezes":
             return {"type": "freeze", **validate.freeze_body(body)}, body
+        if route == "amendments":
+            # The path check has passed, so the advisory and its ecosystem are known.
+            eco = self.state.advisories[params["advisory_id"]]["ecosystem"]
+            return {"type": "amendment", "advisory_id": params["advisory_id"],
+                    "ecosystem": eco, **validate.amendment_body(body, eco)}, body
+        if route == "withdrawal":
+            return {"type": "withdrawal", "advisory_id": params["advisory_id"],
+                    **validate.withdrawal_body(body)}, body
+        if route == "acceptances":
+            return {"type": "acceptance", **validate.acceptance_body(body)}, body
         raise not_found("no such endpoint")
 
     def _execute(self, scope, key, path, canon, event):
@@ -177,7 +192,9 @@ class Service:
                     raise conflict("already_planned", f"day {event['day']} already has a plan")
                 event = {**event, "upgrades": planner.plan(self.state, event["day"],
                                                            event["slots"])}
-            elif event["type"] == "freeze":
+            elif event["type"] in ("freeze", "acceptance"):
+                # Stage 2 /freezes, which stage 4 /acceptances follows (B3): stale, then
+                # 404 for an unknown or foreign deployment, then the state checks.
                 stale(event["day"], self.state.day)
                 self._owned(scope, event["deployment_id"])
             status, body = self.state.apply(event)
@@ -201,8 +218,10 @@ class Service:
     def _read(self, request: Request, scope: str):
         state, route = self.state, request.route
         if route == "deployment":
+            # Stage 4 gives `known` only to /exposures and /summary (B5): here it is an
+            # unknown parameter, ignored as stage 1 ignores every other.
             deployment_id = request.params["deployment_id"]
-            as_of = self._as_of(request.query)
+            as_of = self._present(self._as_of(request.query))
             if as_of is not None:
                 return 200, {"deployment": state.past_deployment(deployment_id, as_of)}
             return 200, {"deployment": state.deployment_view(deployment_id)}
@@ -210,15 +229,16 @@ class Service:
             return 200, {"advisory": state.advisory_view(request.params["advisory_id"])}
         if route == "summary":
             as_of = self._as_of(request.query)
+            cut = self._known(request.query, as_of)
+            as_of = self._present(as_of)
             if as_of is not None:
-                return 200, state.past_summary(as_of)
+                return 200, state.past_summary(as_of, cut)
             return 200, state.summary()
         return 200, self._exposures(request.query, scope)
 
     def _as_of(self, query: dict):
         """Stage 3 `as_of`: a day from the floor to the highest accepted day, parsed by
-        `validate.bounded`. None when absent, and when it is the highest accepted day:
-        the fleet as of that day is exactly the present one, so the present reads serve it."""
+        `validate.bounded`, or None when absent."""
         if "as_of" not in query:
             return None
         values = query["as_of"]
@@ -227,14 +247,38 @@ class Service:
         state = self.state
         if state.day < state.floor:
             raise invalid("as_of is out of range")
-        day = validate.bounded(values[0], "as_of", state.floor, state.day)
-        return None if day == state.day else day
+        return validate.bounded(values[0], "as_of", state.floor, state.day)
+
+    def _present(self, as_of):
+        """None for the highest accepted day: the fleet as of that day is exactly the
+        present one, so the present reads serve it."""
+        return None if as_of is None or as_of == self.state.day else as_of
+
+    def _known(self, query: dict, as_of):
+        """Stage 4 `known`, checked after `as_of`: a day from `as_of` (and the late floor of
+        an imported document) to the highest accepted day; 422 without `as_of` or when
+        repeated. Returns the cut it reads at: the seq of the first request accepted with a
+        day after `known`, or None when it reads the present knowledge (`known` is the
+        highest accepted day, or absent)."""
+        if "known" not in query:
+            return None
+        values = query["known"]
+        if len(values) != 1:
+            raise invalid("known is given more than once")
+        if as_of is None:
+            raise invalid("known needs as_of")
+        state = self.state
+        low = max(as_of, state.late_floor)
+        if state.day < low:
+            raise invalid("known is out of range")
+        known = validate.bounded(values[0], "known", low, state.day)
+        return state.cut(known)
 
     def _exposures(self, query: dict, scope: str) -> dict:
         """§9: open exposures in (deployment_id, advisory_id) order, paged. Stage 3: `as_of`
         is checked after `after`; the `deployment_id` check stays last, as in stage 2."""
         for name, values in query.items():
-            if name in ("deployment_id", "limit", "after", "ecosystem", "as_of") and \
+            if name in ("deployment_id", "limit", "after", "ecosystem", "as_of", "known") and \
                     len(values) != 1:
                 raise invalid(f"{name} is given more than once")
         eco = None
@@ -252,6 +296,8 @@ class Service:
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
         as_of = self._as_of(query)
+        cut = self._known(query, as_of)
+        as_of = self._present(as_of)
         visible = [d for d, row in self.state.deployments.items()
                    if not scope.startswith("team:") or team_scope(row["team_id"]) == scope]
         if "deployment_id" in query:
@@ -260,8 +306,8 @@ class Service:
                 raise not_found(f"no deployment {wanted}")
             visible = [wanted]
         if as_of is not None:
-            records, more = self.state.past_page(visible, after, limit, eco, as_of)
-            return {"exposures": [self.state.past_view(r, as_of) for r in records],
+            records, more = self.state.past_page(visible, after, limit, eco, as_of, cut)
+            return {"exposures": [self.state.past_view(r, as_of, cut) for r in records],
                     "has_more": more}
         page, more = self.state.page(visible, after, limit, eco)
         return {"exposures": [self.state.exposure_view(d, a) for d, a in page],
