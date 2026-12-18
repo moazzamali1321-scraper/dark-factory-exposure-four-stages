@@ -16,7 +16,7 @@ Loading the page needs no token; the page asks for the operations token.
   down. To keep it across *new* containers as well, add `-v exposure-data:/data`.
 - `PLANNER=baseline` switches the planner to the Stage 2 spec's starting policy. That is
   only for comparing quarter losses. The default is the service's own planner.
-- `POST /import` also accepts a Stage 1 export (format version 1). Its packages become
+- `POST /_test/import` also accepts a Stage 1 export (format version 1). Its packages become
   `plain` packages, and its stored retries replay unchanged.
 
 ## Tests
