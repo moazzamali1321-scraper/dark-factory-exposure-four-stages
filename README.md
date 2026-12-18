@@ -13,9 +13,9 @@ The software in `stage-1/` and `stage-2/` was built by a three-seat factory in o
 
 | Seat (as the room shows it) | Mandate | Role |
 |---|---|---|
-| Express Lead (Atlas) | `mandates/atlas.md` | Coordinates the work, writes the task briefs, rules on disputed decisions |
-| Express Author (Pixel) | `mandates/pixel.md` | Implements the work items |
-| Express Reviewer (Oracle) | `mandates/oracle.md` | Reviews each handoff independently, including security |
+| Express Lead (Atlas) | `mandates/expresslead.md` | Coordinates the work, writes the task briefs, rules on disputed decisions |
+| Express Author (Pixel) | `mandates/expressauthor.md` | Implements the work items |
+| Express Reviewer (Oracle) | `mandates/expressreviewer.md` | Reviews each handoff independently, including security |
 
 How the factory works, what it costs and how it catches bad work is in `FACTORY.md`.
 
@@ -26,7 +26,8 @@ How the factory works, what it costs and how it catches bad work is in `FACTORY.
 | `README.md` | This file |
 | `FACTORY.md` | The factory: seats, design choices, costs, failure handling |
 | `mandates/` | One mandate per seat, each naming its harness and model |
-| `room.json` | The Band room, downloaded unchanged from the Band console (Download full session). _Not yet committed: the team owner adds it at the end of the run._ |
+| `room.json` | The Band room, downloaded unchanged from the Band console (Download full session). Committed; the team owner replaces it with the final download at the end of the run. |
+| `usage.json` | Tokens the agents used, per model (`python -m harness usage`) |
 | `stage-1/` | The stage-1 service: `Dockerfile`, `RUN.md`, source in `app/`, the band's own tests in `tests/` |
 | `stage-2/` | The stage-2 service, laid out the same way. It adds version ecosystems, yanks, freezes, slot-counted plans, import of a stage-1 export, and the operations dashboard at `/dashboard` |
 
