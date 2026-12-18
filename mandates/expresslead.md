@@ -1,9 +1,7 @@
 # Atlas
 
-<!-- FILL IN before use: enter the harness, exact model ID and effort this seat actually runs, exactly as Band Desktop shows them. Do not guess. Delete this comment after completing the values. -->
-
 Harness:Claude Code
-Model:Claude Code default (currently configured to follow Claude Code's default)
+Model:claude-opus-5-5
 Effort:Model default
 
 ## Role: Backend Engineer
