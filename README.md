@@ -1,8 +1,8 @@
 # Exposure: Starfield x BAND Dark Factory submission
 
 **Track:** `exposure`. Stages completed: **stage 1** (`stage-1/`) and **stage 2** (`stage-2/`).
-Stage 2 passes the kickoff harness in host mode; its isolated-mode run is **pending**
-(see [Run the checks](#run-the-checks)).
+Stage 2 passes the kickoff harness in host mode and, run from Linux (WSL with Docker
+integration), in isolated mode (see [Run the checks](#run-the-checks)).
 
 **Team:** BotSquad
 **Team Members:**
@@ -77,8 +77,8 @@ python -m harness run --track exposure --repo <path-to-this-repository> --stage 
 
 A `--stage 2` run checks stage 1 too, and runs `stage-1/` as the upgrade source.
 
-**Stage 2 status:** host mode passes (stage 1 and stage 2). Isolated mode is **pending**: it
-has not been run successfully yet (see below).
+**Stage 2 status:** host mode passes (stage 1 and stage 2). Isolated mode passes (stage 1
+and stage 2) when run from Linux (WSL with Docker integration); see the Windows note below.
 
 **On Windows:**
 - Set `PYTHONUTF8=1` for the harness.
