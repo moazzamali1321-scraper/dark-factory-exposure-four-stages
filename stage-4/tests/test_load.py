@@ -15,12 +15,14 @@ import time
 import unittest
 
 from app import transfer
+from app.errors import ApiError
 from app.state import State, reset_event
 from support import FEED, OPS, SCANNER, Service
 
 TEAMS, DEPLOYMENTS, PACKAGES, RELEASES_EACH, ADVISORIES_EACH, PER_DEPLOYMENT = \
     20, 300, 100, 30, 6, 30
 LIMIT = 0.8
+SPEC_LIMIT = 1.0        # stage 4's burst is held to the spec; 0.8 s stays an internal target
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 
 
@@ -242,6 +244,102 @@ class AdversarialLoad(unittest.TestCase):
         # the cycle moves as a pair, and no set closes the chain's bottom
         self.assertFalse(any(u["package"] == "c11" for u in upgrades))
         self.assertTrue(any(u["package"] == "x" for u in upgrades))
+
+
+# --- stage 4: reads of what was known and late scans among the burst ------------------------
+
+def revised_document(days: int = 16) -> dict:
+    """The worst-case fleet carried on to day `days - 1`: each day rescans thirty
+    deployments, some of them late, amends and withdraws advisories, flags exploits found late
+    and accepts risk. So reads with `known` cut a long log, and a late scan rebuilds weeks."""
+    document = worst_case_document()
+    events = document["body"]["events"]
+    rng = random.Random(13)
+    packages = [f"pkg-{i}" for i in range(PACKAGES)]
+    state = State.from_reset(events[0])
+    for event in events[1:]:
+        state.apply(event)
+    advisories = sorted(state.advisories)
+    added = []
+    for day in range(3, days):
+        for i in rng.sample(range(DEPLOYMENTS), 30):
+            running = sorted(rng.sample(packages, PER_DEPLOYMENT))
+            added.append({"type": "scan", "deployment_id": f"d{i:03}",
+                          "day": max(3, day - rng.choice([0, 0, 1, 4, 9])),
+                          "packages": [{"ecosystem": e, "package": p,
+                                        "version": spelled(e, rng.randint(0, 9))}
+                                       for e, p in sorted((eco_of(p), p) for p in running)]})
+        for a in rng.sample(advisories, 6):
+            added.append({"type": "amendment", "advisory_id": a,
+                          "ecosystem": state.advisories[a]["ecosystem"], "day": day,
+                          "severity": rng.randint(0, 100)})
+        added.append({"type": "withdrawal", "advisory_id": advisories.pop(), "day": day})
+    for event in added:
+        try:
+            state.apply(event)
+        except ApiError:
+            continue        # a scan made stale, or an advisory withdrawn since: left out
+        events.append(event)
+    for (d, a) in rng.sample(sorted(state.open_pairs(state.deployments)), 200):
+        event = {"type": "acceptance", "deployment_id": d, "advisory_id": a,
+                 "until": days + rng.randint(0, 20), "day": days - 1}
+        state.apply(event)
+        events.append(event)
+    return transfer.export(events, state, [])
+
+
+class RevisedLoad(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.service = Service()
+        cls.document = revised_document()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.service.stop()
+
+    def test_50_in_flight_with_known_reads_and_late_scans(self):
+        started = time.monotonic()
+        self.assertEqual(self.service.call("POST", "/_test/import", self.document,
+                                           timeout=10)[0], 204)
+        print(f"\nrevised document imported in {time.monotonic() - started:.2f} s")
+        calls = [("POST", "/plans", {"day": 15, "slots": 1000}, OPS)]
+        calls += [("GET", f"/exposures?limit=500&as_of={3 + i}&known={5 + i}", None, OPS)
+                  for i in range(8)]
+        calls += [("GET", f"/summary?as_of={2 + i}&known={8 + i}", None, OPS) for i in range(6)]
+        calls += [("GET", "/exposures?limit=500" + ("&as_of=6" if i % 2 else ""), None, OPS)
+                  for i in range(5)]
+        calls += [("GET", "/summary" + ("?as_of=4" if i % 2 else ""), None, OPS)
+                  for i in range(5)]
+        calls += [("GET", f"/deployments/d{i:03}?as_of={i + 2}", None, OPS) for i in range(5)]
+        calls += [("POST", f"/deployments/d{i:03}/scans", {"day": 15 - (i % 12), "packages": [
+            {"ecosystem": eco_of("pkg-1"), "package": "pkg-1",
+             "version": spelled(eco_of("pkg-1"), 20)}]}, SCANNER) for i in range(40, 50)]
+        calls += [("POST", "/releases", {"ecosystem": "crane", "package": "pkg-new",
+                                         "version": f"1.{i}-1", "day": 15}, FEED)
+                  for i in range(10)]
+        self.assertEqual(len(calls), 50)
+        barrier = threading.Barrier(len(calls))
+        results = [None] * len(calls)
+
+        def run(index):
+            method, path, body, token = calls[index]
+            barrier.wait()
+            began = time.monotonic()
+            status, answer = self.service.call(method, path, body, token, timeout=10)
+            results[index] = (status, time.monotonic() - began, path, answer)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        slowest = max(results, key=lambda r: r[1])
+        print(f"revised, 50 in flight: slowest {slowest[1]:.3f} s ({slowest[2]}); "
+              f"plan {results[0][1]:.3f} s")
+        for status, took, path, answer in results:
+            self.assertIn(status, (200, 201), (path, answer))
+            self.assertLess(took, SPEC_LIMIT, path)
 
 
 if __name__ == "__main__":

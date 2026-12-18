@@ -481,6 +481,12 @@ class UpgradeFromStage3(unittest.TestCase):
                 self.assertEqual(again.call("GET", query, token=OPS), answer, query)
             got = again.call("GET", "/exposures?as_of=4&known=4", token=OPS)
             self.assertEqual(got[0], 422)
+            got = again.call("POST", "/deployments/d3/scans", {"day": 4, "packages": [
+                {"package": "pa", "version": "1.0.0"}]}, SCANNER)
+            self.assertEqual((got[0], got[1]["error"]["code"]), (409, "stale_time"))
+            again.restart_hard()                # and across a kill of the importer
+            self.assertEqual(again.call("GET", "/exposures?as_of=4&known=4",
+                                        token=OPS)[0], 422)
         finally:
             again.stop()
 

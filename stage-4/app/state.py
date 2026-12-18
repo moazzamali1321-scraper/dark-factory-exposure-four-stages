@@ -170,6 +170,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.summary_changes = 0                       # applied events that could move §11
         self._summary = None
         self.pair_cache = None                         # planner: (changes, day, pairs)
+        self.group_cache: dict[str, tuple] = {}        # planner: d -> (open ids, by package)
         self.plan_ctx = None
         self.floor = 0                                 # reads as_of an earlier day: 422
         self.late_floor = 0                            # scans before it 409, `known` 422
@@ -289,15 +290,18 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         its end, as known now (a base list). Only the rows of deployments whose exposures
         changed since the last kept list are worked out again. A record's closed day may
         already be later than `today`, set by the event that ends the day."""
-        if not touched:
-            return
-        previous = self.day_lists[self.list_days[-1]] if self.list_days else []
-        kept = [r for r in previous if r.d not in touched]
-        for d in touched:
-            kept.extend(r for r in self.deployments[d]["records"] if r.open_at(today))
-        kept.sort(key=_record_key)
-        self.list_days.append(today)
-        self.day_lists[today] = kept
+        if touched:
+            previous = self.day_lists[self.list_days[-1]] if self.list_days else []
+            kept = [r for r in previous if r.d not in touched]
+            for d in touched:
+                kept.extend(r for r in self.deployments[d]["records"] if r.open_at(today))
+            kept.sort(key=_record_key)
+            self.list_days.append(today)
+            self.day_lists[today] = kept
+        # The day's summary totals, worked out once now that nothing dated `today` but a
+        # late scan (a patch, taken out and put back by `past_summary`) can change them.
+        criticality = {d: self.settings_at(d, today)[0] for d in self.deployments}
+        self.base_totals[today] = self._totals(self.base_at(today), today, criticality)
 
     def release_of(self, pkg: tuple, text: str):
         """The release of `pkg` that is the same version as `text`, or None."""
@@ -667,7 +671,23 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             for a, r in sorted(held.items())}
         self.touched.add(d)
         for day in range(late, self.day):
-            self.patches.setdefault(day, []).append((self.seq, d, records))
+            self.patches.setdefault(day, []).append(
+                (self.seq, d, records, self._patch_delta(d, day, records)))
+
+    def _patch_delta(self, d: str, day: int, records: list) -> dict:
+        """What a patch of deployment `d` changes in `day`'s summary totals: its records open
+        at the end of `day`, less `d`'s rows of the base list. Worked out once, here, so a
+        read of what was known adds deltas instead of counting rows (`past_summary`)."""
+        criticality = {d: self.settings_at(d, day)[0]}
+        base = self.base_at(day)
+        low = bisect.bisect_left(base, d, key=_deployment_of)
+        high = bisect.bisect_right(base, d, key=_deployment_of)
+        delta = self._totals([r for r in records if r.open_at(day)], day, criticality)
+        for a, slot in self._totals(base[low:high], day, criticality).items():
+            mine = delta.setdefault(a, [0, 0, 0])
+            for k in range(3):
+                mine[k] -= slot[k]
+        return delta
 
     # ---- the present --------------------------------------------------------------------
 
@@ -753,12 +773,12 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return self.day_lists[self.list_days[at - 1]] if at else []
 
     def _latest_patches(self, day: int, cut) -> dict:
-        """Deployment -> its records as last rebuilt before `cut`, from the patches of
-        `day`."""
+        """Deployment -> (records, summary delta) as last rebuilt before `cut`, from the
+        patches of `day`."""
         latest = {}
-        for seq, d, records in self.patches.get(day, ()):
+        for seq, d, records, delta in self.patches.get(day, ()):
             if cut is None or seq < cut:
-                latest[d] = records
+                latest[d] = (records, delta)
         return latest
 
     def rows_at(self, day: int, cut=None) -> list:
@@ -781,7 +801,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             for d in sorted(latest):
                 low = bisect.bisect_left(rows, d, key=_deployment_of)
                 high = bisect.bisect_right(rows, d, key=_deployment_of)
-                rows[low:high] = sorted((r for r in latest[d] if r.open_at(day)),
+                rows[low:high] = sorted((r for r in latest[d][0] if r.open_at(day)),
                                         key=_record_key)
         if cut is None:
             self.now_rows[day] = (len(self.patches.get(day, ())), rows)
@@ -845,21 +865,22 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def _totals(self, rows, day: int, criticality: dict) -> dict:
         """Per advisory: [open, overdue, Σ criticality × overdue factor of the exposures not
         accepted], over `rows` at the end of `day`."""
-        totals, severity = {}, {}
+        totals, allowed = {}, {}                # allowed: advisory -> days §9 gives to fix
+        accepted = self.acceptances
         for record in rows:
             a = record.a
-            sev = severity.get(a)
-            if sev is None:
-                sev = severity[a] = self.severity_on(a, day)
             slot = totals.get(a)
             if slot is None:
                 slot = totals[a] = [0, 0, 0]
+                allowed[a] = fix_by(0, self.severity_on(a, day))
             slot[0] += 1
-            if self.acceptances and self.accepted_until(record.d, a, day) is not None:
+            d = record.d
+            if accepted and (d, a) in accepted and \
+                    self.accepted_until(d, a, day) is not None:
                 continue
-            late = day > fix_by(record.opened, sev)
+            late = day > record.opened + allowed[a]
             slot[1] += late
-            slot[2] += criticality[record.d] * (OVERDUE_FACTOR if late else 1)
+            slot[2] += criticality[d] * (OVERDUE_FACTOR if late else 1)
         return totals
 
     def past_summary(self, day: int, cut=None) -> dict:  # pylint: disable=too-many-locals
@@ -875,23 +896,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             found = self._known_get(("summary", day, cut))
             if found is not None:
                 return dict(found)
-        criticality = {d: self.settings_at(d, day)[0] for d in self.deployments}
-        base = self.base_at(day)
         totals = self.base_totals.get(day)
         if totals is None:
-            totals = self.base_totals[day] = self._totals(base, day, criticality)
+            criticality = {d: self.settings_at(d, day)[0] for d in self.deployments}
+            totals = self.base_totals[day] = self._totals(self.base_at(day), day, criticality)
         latest = self._latest_patches(day, cut)
         if latest:
             totals = {a: list(slot) for a, slot in totals.items()}
-            for d in latest:
-                low = bisect.bisect_left(base, d, key=_deployment_of)
-                high = bisect.bisect_right(base, d, key=_deployment_of)
-                for a, slot in self._totals(base[low:high], day, criticality).items():
-                    mine = totals[a]
-                    for k in range(3):
-                        mine[k] -= slot[k]
-                patched = [r for r in latest[d] if r.open_at(day)]
-                for a, slot in self._totals(patched, day, criticality).items():
+            for _, delta in latest.values():    # each patched deployment's change
+                for a, slot in delta.items():
                     mine = totals.setdefault(a, [0, 0, 0])
                     for k in range(3):
                         mine[k] += slot[k]

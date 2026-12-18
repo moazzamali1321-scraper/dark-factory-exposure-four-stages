@@ -19,7 +19,8 @@ that rule 3 lets join the plan together would close an open exposure. `closing` 
 such a set exactly (see its docstring for why the search is complete and how it is pruned).
 
 Two policies:
-- "baseline" is stage 3's starting policy, exactly as written (`starting`).
+- "baseline" is stage 3's starting policy, exactly as written (`starting`). Stage 4 leaves
+  off every exposure accepted on the plan's day (`_pairs`), for both policies and rule 4.
 - "horizon" (the default) values an upgrade by the loss it avoids until the deployment's next
   plannable day (§11 weights over those days, counting a future overdue factor and the
   advisory's per-mille exploitation likelihood). It fills slots greedily with the option of
@@ -153,18 +154,43 @@ def _pairs(state, day: int) -> dict:
     cached = state.pair_cache
     if cached is not None and cached[0] == state.changes and cached[1] == day:
         return cached[2]
-    pairs: dict = {}
+    found: dict = {}
+    accepted = state.acceptances
     for deployment_id in sorted(state.deployments):
         if not plannable(state, deployment_id, day):
             continue
-        for advisory_id, exposure in state.open[deployment_id].items():
-            if state.accepted_until(deployment_id, advisory_id, day) is not None:
-                continue                        # stage 4: accepted on the plan's day
-            pkg = (exposure["ecosystem"], exposure["package"])
-            pairs.setdefault((deployment_id, pkg), set()).add(advisory_id)
-    found = {pair: frozenset(ids) for pair, ids in sorted(pairs.items())}
+        here = state.open[deployment_id]
+        skipped = {a for a in here
+                   if accepted and (deployment_id, a) in accepted and
+                   state.accepted_until(deployment_id, a, day) is not None}
+        for pkg, ids in _grouped(state, deployment_id, here):
+            ids = ids - skipped if skipped else ids     # stage 4: accepted on the plan's day
+            if ids:
+                found[(deployment_id, pkg)] = ids
     state.pair_cache = (state.changes, day, found)
     return found
+
+
+def warm(state) -> None:
+    """Build every deployment's grouping now (after an import or a restart), so the first
+    plan after it does not."""
+    for deployment_id, here in state.open.items():
+        _grouped(state, deployment_id, here)
+
+
+def _grouped(state, deployment_id: str, here: dict) -> list:
+    """The deployment's open advisory ids by package, in package order. An advisory's
+    package never changes, so the grouping is kept until the set of open ids changes."""
+    keys = frozenset(here)
+    cached = state.group_cache.get(deployment_id)
+    if cached is not None and cached[0] == keys:
+        return cached[1]
+    groups: dict = {}
+    for advisory_id, exposure in here.items():
+        groups.setdefault((exposure["ecosystem"], exposure["package"]), set()).add(advisory_id)
+    grouped = [(pkg, frozenset(ids)) for pkg, ids in sorted(groups.items())]
+    state.group_cache[deployment_id] = (keys, grouped)
+    return grouped
 
 
 def _running(state, deployment_id: str, pkg: tuple) -> str:

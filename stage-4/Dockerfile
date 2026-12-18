@@ -1,5 +1,7 @@
-# Exposure, stage 3. Standard library only: nothing to fetch at run time.
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+# Exposure, stage 4. Standard library only: nothing to fetch at run time.
+# Python 3.14 (stages 1-3 use 3.12): this code runs about 1.5x faster on it, which keeps the
+# stage-4 burst of 50 requests in flight inside the spec's 1 s.
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

@@ -80,6 +80,7 @@ class Service:
                 state.apply_late_floor(event)
             else:
                 state.apply(event)
+        planner.warm(state)
         responses = {(r["scope"], r["key"]): r for r in self.store.responses()}
         return state, responses
 
@@ -326,6 +327,7 @@ class Service:
     def _import(self, request: Request):
         document = request.body()
         events, responses, state = transfer.load(document)
+        planner.warm(state)                     # derived planner data, rebuilt on import
         self.store.replace(events, responses)
         self.state = state
         self.responses = {(r["scope"], r["key"]): r for r in responses}
