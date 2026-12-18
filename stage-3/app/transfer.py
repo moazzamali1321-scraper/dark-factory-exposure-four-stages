@@ -4,11 +4,16 @@ The document is `{"format", "version", "body", "digest"}`. The digest is SHA-256
 canonical JSON of the rest, so the service recognises its own documents in any container
 built from this source. It is a recognition and integrity check, not a secret.
 
-This service exports format version 2. It imports version 2 and version 1, the document the
-stage-1 service exports. A version 1 document has no ecosystems: each of its events is held to
-the stage-1 shape and then given `"ecosystem": "plain"` wherever it names a package. Its
-stored responses are kept exactly as the stage-1 service sent them, so a retry repeats them
-byte for byte.
+This service exports format version 3. It imports version 3, version 2 (the document the
+stage-2 service exports) and version 1 (the stage-1 service's). A version 1 document has no
+ecosystems: each of its events is held to the stage-1 shape and then given
+`"ecosystem": "plain"` wherever it names a package. A version 2 or 1 document has no
+requirements: each release event is given `"requires": []`. Stored responses are kept exactly
+as the exporting service sent them, so a retry repeats them byte for byte.
+
+Reads of the past (stage 3) start at the floor: after an import of a version 2 or 1 document,
+the document's highest day. The floor is an event of its own, straight after the reset, so it
+is kept in the log, survives a restart and travels in a version 3 export.
 
 An import never trusts the document's derived data. Every event passes the request
 validators and is replayed through `State.apply`, so it meets every state check a live
@@ -24,7 +29,8 @@ from .errors import ApiError, invalid
 from .state import State, check_event_shape, check_reset_event
 
 FORMAT = "exposure-export"
-VERSION = 2
+VERSION = 3
+STAGE_2_VERSION = 2
 STAGE_1_VERSION = 1
 STORED_STATUSES = (200, 201, 404, 409)
 PLAIN = "plain"
@@ -54,8 +60,22 @@ def export(events: list, state: State, responses: list) -> dict:
             "digest": _digest(FORMAT, VERSION, body)}
 
 
+def _lift_stage_2(event):
+    """A stage-2 event in this service's shape: a release requires nothing. A stage-2 event
+    never carries `requires`, and there is no floor event in a stage-2 document."""
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        raise invalid("an event must be an object with a type")
+    if event["type"] == "floor":
+        raise invalid("an earlier stage's document has no floor")
+    if event["type"] == "release":
+        if "requires" in event:
+            raise invalid("an earlier stage's document has no requirements")
+        return {**event, "requires": []}
+    return event
+
+
 def _lift(event):
-    """A stage-1 event in this service's shape: every package it names is in plain. A
+    """A stage-1 event in the stage-2 shape: every package it names is in plain. A
     stage-1 event never names an ecosystem, and has no yanks or freezes."""
     if not isinstance(event, dict) or not isinstance(event.get("type"), str):
         raise invalid("an event must be an object with a type")
@@ -84,7 +104,7 @@ def load(document) -> tuple[list, list, State]:
     validate.obj(document, ("format", "version", "body", "digest"), what="the document")
     version = document["version"]
     if document["format"] != FORMAT or not validate.is_int(version) or \
-            version not in (STAGE_1_VERSION, VERSION):
+            version not in (STAGE_1_VERSION, STAGE_2_VERSION, VERSION):
         raise invalid("the document is not an export of this service")
     if not isinstance(document["digest"], str) or \
             document["digest"] != _digest(document["format"], version, document["body"]):
@@ -96,8 +116,19 @@ def load(document) -> tuple[list, list, State]:
         raise invalid("the document holds no events")
     checked = [check_reset_event(events[0])]
     state = State.from_reset(checked[0])
-    for number, raw in enumerate(events[1:], start=1):
-        event = check_event_shape(_lift(raw) if version == STAGE_1_VERSION else raw)
+    floor = None
+    rest = events[1:]
+    if version == VERSION and rest and isinstance(rest[0], dict) and \
+            rest[0].get("type") == "floor":
+        floor = check_floor_event(rest[0])
+        state.apply_floor(floor)
+        rest = rest[1:]
+    for number, raw in enumerate(rest, start=2 if floor else 1):
+        if version == STAGE_1_VERSION:
+            raw = _lift_stage_2(_lift(raw))
+        elif version == STAGE_2_VERSION:
+            raw = _lift_stage_2(raw)
+        event = check_event_shape(raw)
         try:
             state.apply(event)
         except ApiError as error:
@@ -105,12 +136,24 @@ def load(document) -> tuple[list, list, State]:
         checked.append(event)
     if body["day"] != state.day or not validate.is_int(body["day"]):
         raise invalid("the document's day does not match its events")
+    if floor is not None and floor["day"] > state.day:
+        raise invalid("the document's floor is after its day")
     recomputed = _exposures(state)
     if version == STAGE_1_VERSION:
         recomputed = _stage_1_exposures(recomputed)
     if validate.canonical(body["exposures"]) != validate.canonical(recomputed):
         raise invalid("the document's exposures do not match its events")
+    if version != VERSION:
+        floor = {"type": "floor", "day": state.day}
+        state.apply_floor(floor)
+    if floor is not None:
+        checked.insert(1, floor)
     return checked, _responses(body["responses"], state), state
+
+
+def check_floor_event(event) -> dict:
+    validate.obj(event, ("type", "day"), what="the floor event")
+    return {"type": "floor", "day": validate.day(event["day"])}
 
 
 def _responses(rows, state: State) -> list:

@@ -54,7 +54,8 @@ class Stage2Case(unittest.TestCase):
 class Ecosystems(Stage2Case):
     def test_a_package_is_its_ecosystem_and_its_name(self):
         self.assertEqual(self.ok(self.release("wren", "1.0.0"), 201)["release"],
-                         {"ecosystem": "wren", "package": "libz", "version": "1.0.0", "day": 0})
+                         {"ecosystem": "wren", "package": "libz", "version": "1.0.0", "day": 0,
+                          "requires": []})
         self.ok(self.release("crane", "1.0.0"), 201)      # another package: no conflict
         self.assertEqual(self.ok(self.release(None, "1.0.0"), 201)["release"]["ecosystem"],
                          "plain")

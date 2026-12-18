@@ -1,5 +1,5 @@
-"""Strict input validation (spec §3, §4; stage 2 ecosystems and versions). Every failure is
-`422 validation_failed`.
+"""Strict input validation (spec §3, §4; stage 2 ecosystems and versions; stage 3
+requirements and integer query parameters). Every failure is `422 validation_failed`.
 
 The validators return normalized copies of request bodies. The same functions check the
 events of an imported document, so an import can never hold what a request could not.
@@ -21,6 +21,7 @@ ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 MAX_SLOTS = 1000
 MAX_RANGES = 10
+MAX_REQUIRES = 10
 
 
 # --- JSON ------------------------------------------------------------------------------
@@ -200,16 +201,43 @@ def reset_body(body) -> dict:
             "scanner_token": tokens[1], "ops_token": tokens[2]}
 
 
+def requires(value, eco: str, own: str) -> list[dict]:
+    """Stage 3: a release's `requires`. Up to 10 entries, each naming another package of the
+    release's ecosystem at most once, with a range of that ecosystem's versions. Kept in the
+    order sent, with range text as written."""
+    if not isinstance(value, list):
+        raise invalid("requires must be a list")
+    if len(value) > MAX_REQUIRES:
+        raise invalid(f"requires holds at most {MAX_REQUIRES} requirements")
+    out, named = [], set()
+    for one in value:
+        obj(one, ("package", "range"), what="a requirement")
+        name = package(one["package"], "a requirement's package")
+        if name == own:
+            raise invalid("a release cannot require its own package")
+        if name in named:
+            raise invalid(f"package {name!r} is required twice")
+        named.add(name)
+        bounds = ranges([one["range"]], eco)[0]
+        out.append({"package": name, "range": bounds})
+    return out
+
+
 def release_body(body) -> dict:
+    obj(body, ("package", "version", "day"), ("ecosystem", "requires"))
+    eco = ecosystem(body)
+    name = package(body["package"])
+    return {"ecosystem": eco, "package": name,
+            "version": version(body["version"], eco), "day": day(body["day"]),
+            "requires": requires(body["requires"], eco, name) if "requires" in body else []}
+
+
+def yank_body(body) -> dict:
+    """Stage 2 `POST /yanks`: names a release the way a release does, without `requires`."""
     obj(body, ("package", "version", "day"), ("ecosystem",))
     eco = ecosystem(body)
     return {"ecosystem": eco, "package": package(body["package"]),
             "version": version(body["version"], eco), "day": day(body["day"])}
-
-
-def yank_body(body) -> dict:
-    """Stage 2 `POST /yanks`: names a release the way a release does."""
-    return release_body(body)
 
 
 def advisory_body(body) -> dict:
@@ -292,13 +320,21 @@ def freeze_body(body) -> dict:
 def digest_form(route: str, body):
     """What a retry's digest covers (§12): the body as sent, except that `ecosystem` with
     the value "plain" is dropped from a release, advisory or yank body and from each scan
-    entry. A request a stage-1 client could have sent is therefore hashed exactly as the
-    stage-1 service hashed it, and naming plain is the same body as leaving it out."""
+    entry, and `requires` with the value [] is dropped from a release body. A request an
+    earlier stage's client could have sent is therefore hashed exactly as that stage's
+    service hashed it; naming plain, or requiring nothing, is the same body as leaving it
+    out. A non-empty `requires` stays exactly as sent, order included."""
     def drop(row):
         if isinstance(row, dict) and row.get("ecosystem") == PLAIN:
             return {k: v for k, v in row.items() if k != "ecosystem"}
         return row
-    if route in ("releases", "advisories", "yanks"):
+    if route == "releases":
+        body = drop(body)
+        if isinstance(body, dict) and body.get("requires") == [] and \
+                isinstance(body["requires"], list):
+            return {k: v for k, v in body.items() if k != "requires"}
+        return body
+    if route in ("advisories", "yanks"):
         return drop(body)
     if route == "scans" and isinstance(body, dict) and isinstance(body.get("packages"), list):
         return {**body, "packages": [drop(row) for row in body["packages"]]}
@@ -308,6 +344,22 @@ def digest_form(route: str, body):
 def plan_body(body) -> dict:
     obj(body, ("day", "slots"))
     return {"day": day(body["day"]), "slots": integer(body["slots"], "slots", 0, MAX_SLOTS)}
+
+
+def bounded(text: str, name: str, low: int, high: int) -> int:
+    """Stage 3: an integer query parameter from `low` to `high`. Non-empty ASCII digits;
+    leading zeros are stripped and the rest is compared with `high` as text before any
+    conversion, so no length of input reaches `int()` out of range."""
+    if not isinstance(text, str) or not text or not text.isascii() or not text.isdigit():
+        raise invalid(f"{name} must be an integer from {low} to {high}")
+    digits = text.lstrip("0") or "0"
+    bound = str(high)
+    if len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound):
+        raise invalid(f"{name} must be an integer from {low} to {high}")
+    value = int(digits)
+    if value < low:
+        raise invalid(f"{name} must be an integer from {low} to {high}")
+    return value
 
 
 def idempotency_key(value) -> str:

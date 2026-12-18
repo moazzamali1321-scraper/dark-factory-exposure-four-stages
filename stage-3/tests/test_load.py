@@ -1,4 +1,5 @@
-"""[R2, F2] Load at the §2 data volume: 50 requests in flight, a worst-case plan among them.
+"""[R2, F2; stage 3 DW7] Load at the §2 data volume: 50 requests in flight, a worst-case plan
+and reads of the past among them; and the same with an adversarial plan for rule 4.
 
 The worst-case fleet is built in process with the service's own State, then exported and
 imported. That also measures the import of a full document against its 10 s limit. Its
@@ -98,9 +99,12 @@ class Load(unittest.TestCase):
         self.assertEqual(self.service.call("POST", "/_test/import", self.document,
                                            timeout=10)[0], 204)
         calls = [("POST", "/plans", {"day": 2, "slots": 1000}, OPS)]
-        calls += [("GET", "/exposures?limit=500", None, OPS)] * 10
-        calls += [("GET", "/summary", None, OPS)] * 10
-        calls += [("GET", f"/deployments/d{i:03}", None, OPS) for i in range(9)]
+        calls += [("GET", "/exposures?limit=500", None, OPS)] * 5
+        calls += [("GET", "/exposures?limit=500&as_of=1", None, OPS)] * 5      # the past
+        calls += [("GET", "/summary", None, OPS)] * 5
+        calls += [("GET", f"/summary?as_of={day}", None, OPS) for day in (0, 1, 1, 0, 1)]
+        calls += [("GET", f"/deployments/d{i:03}" + ("?as_of=1" if i % 2 else ""), None, OPS)
+                  for i in range(9)]
         calls += [("POST", f"/deployments/d{i:03}/scans", {"day": 2, "packages": [
             {"ecosystem": eco_of("pkg-1"), "package": "pkg-1",
              "version": spelled(eco_of("pkg-1"), 20)}]}, SCANNER) for i in range(10, 20)]
@@ -130,6 +134,114 @@ class Load(unittest.TestCase):
             self.assertLess(took, LIMIT, path)
         plan = self.service.call("POST", "/plans", {"day": 2, "slots": 1000}, OPS)
         self.assertEqual(plan[1]["error"]["code"], "already_planned")
+
+
+
+# --- an adversarial plan for rule 4 (stage 3 DW7) -------------------------------------------
+
+def adversarial_document(deployments: int = 300) -> dict:
+    """Requirements built to make closing sets hard to find, in wren, on deployments that
+    each run their own versions: a fan-out (libz pinned by twenty holders, so closing libz
+    moves all twenty-one), a chain of twelve whose top cannot follow (so no set closes its
+    bottom), a two-package cycle that only moves together, and a diamond."""
+    rng = random.Random(11)
+
+    def v(j):
+        return f"1.{j}.0"
+
+    def need(package, bounds=(None, None)):
+        return {"package": package, "range": {"introduced": bounds[0], "fixed": bounds[1]}}
+
+    body = {"teams": [{"team_id": f"t{i}", "token": f"test-team-{i}"} for i in range(10)],
+            "deployments": [{"deployment_id": f"d{i:03}", "team_id": f"t{i % 10}",
+                             "criticality": 1 + i % 5, "windows": [0, 1, 2, 3, 4, 5, 6]}
+                            for i in range(deployments)],
+            "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS}
+    events = [reset_event(body)]
+    old, new = (None, v(5)), (v(5), None)
+    for j in range(10):
+        pin = old if j < 5 else new
+
+        def release(package, requires):
+            events.append({"type": "release", "ecosystem": "wren", "package": package,
+                           "version": v(j), "day": 0, "requires": requires})  # pylint: disable=cell-var-from-loop
+        release("libz", [])
+        for h in range(20):
+            release(f"h{h}", [need("libz", pin)])
+        for c in range(11):
+            release(f"c{c}", [need(f"c{c + 1}", pin)] + ([need("gone")] if c == 0 and j >= 5
+                                                         else []))
+        release("c11", [])
+        release("x", [need("y", (v(j), v(j + 1)))])
+        release("y", [need("x", (v(j), v(j + 1)))])
+        release("a", [need("b", pin), need("c", pin)])
+        release("b", [need("d", pin)])
+        release("c", [need("d", pin)])
+        release("d", [])
+    for n, (package, fixed) in enumerate((("libz", v(5)), ("c11", v(5)), ("x", v(3)),
+                                          ("d", v(5)), ("h3", v(2)))):
+        events.append({"type": "advisory", "advisory_id": f"ADV{n}", "ecosystem": "wren",
+                       "package": package, "ranges": [{"introduced": None, "fixed": fixed}],
+                       "severity": 50 + 10 * n, "likelihood": 500, "day": 0})
+    names = (["libz"] + [f"h{h}" for h in range(20)] + [f"c{c}" for c in range(12)] +
+             ["x", "y", "a", "b", "c", "d"])
+    for i in range(deployments):
+        events.append({"type": "scan", "deployment_id": f"d{i:03}", "day": 1, "packages": [
+            {"ecosystem": "wren", "package": p,
+             "version": v(0 if p in ("x", "y") else rng.randint(0, 2))} for p in names]})
+    state = State.from_reset(events[0])
+    for event in events[1:]:
+        state.apply(event)
+    return transfer.export(events, state, [])
+
+
+class AdversarialLoad(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.service = Service()
+        cls.document = adversarial_document()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.service.stop()
+
+    def test_50_in_flight_with_an_adversarial_plan(self):
+        self.assertEqual(self.service.call("POST", "/_test/import", self.document,
+                                           timeout=10)[0], 204)
+        calls = [("POST", "/plans", {"day": 2, "slots": 1000}, OPS)]
+        calls += [("GET", "/exposures?limit=500" + ("&as_of=1" if i % 2 else ""), None, OPS)
+                  for i in range(15)]
+        calls += [("GET", "/summary" + ("?as_of=1" if i % 2 else ""), None, OPS)
+                  for i in range(14)]
+        calls += [("GET", f"/deployments/d{i:03}?as_of={i % 2}", None, OPS) for i in range(10)]
+        calls += [("POST", "/releases", {"ecosystem": "crane", "package": "pkg-new",
+                                         "version": f"1.{i}-1", "day": 2}, FEED)
+                  for i in range(10)]
+        self.assertEqual(len(calls), 50)
+        barrier = threading.Barrier(len(calls))
+        results = [None] * len(calls)
+
+        def run(index):
+            method, path, body, token = calls[index]
+            barrier.wait()
+            started = time.monotonic()
+            status, answer = self.service.call(method, path, body, token, timeout=10)
+            results[index] = (status, time.monotonic() - started, path, answer)
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        slowest = max(results, key=lambda r: r[1])
+        print(f"\nadversarial, 50 in flight: slowest {slowest[1]:.3f} s ({slowest[2]})")
+        for status, took, path, _ in results:
+            self.assertIn(status, (200, 201), path)
+            self.assertLess(took, LIMIT, path)
+        upgrades = results[0][3]["plan"]["upgrades"]
+        # the cycle moves as a pair, and no set closes the chain's bottom
+        self.assertFalse(any(u["package"] == "c11" for u in upgrades))
+        self.assertTrue(any(u["package"] == "x" for u in upgrades))
 
 
 if __name__ == "__main__":

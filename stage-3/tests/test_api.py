@@ -206,8 +206,8 @@ class Exposures(ServiceCase):
         self.libz(day=2)
         rows = self.call("GET", "/exposures", token=OPS)[1]["exposures"]
         self.assertEqual(rows, [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-                                 "version": "1.0.0", "opened_day": 2, "fix_by": 32,
-                                 "exploited": False, "overdue": False}])
+                                 "version": "1.0.0", "via": ["libz"], "opened_day": 2,
+                                 "fix_by": 32, "exploited": False, "overdue": False}])
         # a change does not move fix_by; a later day makes it overdue
         self.call("POST", "/deployments/d1/changes", {"day": 40, "criticality": 5}, OPS)
         row = self.call("GET", "/exposures", token=OPS)[1]["exposures"][0]

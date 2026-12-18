@@ -71,7 +71,10 @@ class Service:
             return State(), {}
         state = State.from_reset(events[0])
         for event in events[1:]:
-            state.apply(event)
+            if event["type"] == "floor":
+                state.apply_floor(event)
+            else:
+                state.apply(event)
         responses = {(r["scope"], r["key"]): r for r in self.store.responses()}
         return state, responses
 
@@ -198,17 +201,41 @@ class Service:
     def _read(self, request: Request, scope: str):
         state, route = self.state, request.route
         if route == "deployment":
-            return 200, {"deployment": state.deployment_view(request.params["deployment_id"])}
+            deployment_id = request.params["deployment_id"]
+            as_of = self._as_of(request.query)
+            if as_of is not None:
+                return 200, {"deployment": state.past_deployment(deployment_id, as_of)}
+            return 200, {"deployment": state.deployment_view(deployment_id)}
         if route == "advisory":
             return 200, {"advisory": state.advisory_view(request.params["advisory_id"])}
         if route == "summary":
+            as_of = self._as_of(request.query)
+            if as_of is not None:
+                return 200, state.past_summary(as_of)
             return 200, state.summary()
         return 200, self._exposures(request.query, scope)
 
+    def _as_of(self, query: dict):
+        """Stage 3 `as_of`: a day from the floor to the highest accepted day, parsed by
+        `validate.bounded`. None when absent, and when it is the highest accepted day:
+        the fleet as of that day is exactly the present one, so the present reads serve it."""
+        if "as_of" not in query:
+            return None
+        values = query["as_of"]
+        if len(values) != 1:
+            raise invalid("as_of is given more than once")
+        state = self.state
+        if state.day < state.floor:
+            raise invalid("as_of is out of range")
+        day = validate.bounded(values[0], "as_of", state.floor, state.day)
+        return None if day == state.day else day
+
     def _exposures(self, query: dict, scope: str) -> dict:
-        """§9: open exposures in (deployment_id, advisory_id) order, paged."""
+        """§9: open exposures in (deployment_id, advisory_id) order, paged. Stage 3: `as_of`
+        is checked after `after`; the `deployment_id` check stays last, as in stage 2."""
         for name, values in query.items():
-            if name in ("deployment_id", "limit", "after", "ecosystem") and len(values) != 1:
+            if name in ("deployment_id", "limit", "after", "ecosystem", "as_of") and \
+                    len(values) != 1:
                 raise invalid(f"{name} is given more than once")
         eco = None
         if "ecosystem" in query:
@@ -217,16 +244,14 @@ class Service:
                 raise invalid("ecosystem must be plain, wren, heron or crane")
         limit = 100
         if "limit" in query:
-            text = query["limit"][0]
-            if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= 500:
-                raise invalid("limit must be an integer from 1 to 500")
-            limit = int(text)
+            limit = validate.bounded(query["limit"][0], "limit", 1, 500)
         after = None
         if "after" in query:
             parts = query["after"][0].split("/")
             if len(parts) != 2 or not all(validate.ID_RE.fullmatch(p) for p in parts):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        as_of = self._as_of(query)
         visible = [d for d, row in self.state.deployments.items()
                    if not scope.startswith("team:") or team_scope(row["team_id"]) == scope]
         if "deployment_id" in query:
@@ -234,6 +259,10 @@ class Service:
             if wanted not in visible:
                 raise not_found(f"no deployment {wanted}")
             visible = [wanted]
+        if as_of is not None:
+            records, more = self.state.past_page(visible, after, limit, eco, as_of)
+            return {"exposures": [self.state.past_view(r, as_of) for r in records],
+                    "has_more": more}
         page, more = self.state.page(visible, after, limit, eco)
         return {"exposures": [self.state.exposure_view(d, a) for d, a in page],
                 "has_more": more}

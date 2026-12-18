@@ -1,4 +1,5 @@
-"""[F1] Stage 2 "Upgrades": the state of a real stage-1 service moves into this one.
+"""[F1] Stage 2 and stage 3 "Upgrades": the state of a real stage-1 or stage-2 service moves
+into this one.
 
 The stage-1 service runs from the `stage-1/` folder beside this one, unchanged and without
 writing into it. A short quarter is played against it with keyed requests, including a
@@ -16,6 +17,8 @@ import unittest
 from support import FEED, OPS, ROOT, SCANNER, Service, fleet
 
 STAGE_1 = ROOT.parent / "stage-1"
+STAGE_2 = ROOT.parent / "stage-2"
+PAST = ("/exposures", "/summary", "/deployments/d1")
 
 
 def body_of(raw: bytes):
@@ -110,6 +113,10 @@ class Upgrade(unittest.TestCase):
         for (method, path, body, token, key), answer in sent:
             self.assertEqual(self.send(self.new, method, path, body, token, key), answer,
                              (path, key))
+        # stage 3: the past before the document's highest day (4) is not there to read
+        for path in PAST:
+            self.assertEqual(self.new.call("GET", f"{path}?as_of=3", token=OPS)[0], 422, path)
+            self.assertEqual(self.new.call("GET", f"{path}?as_of=4", token=OPS)[0], 200, path)
 
         # the same key with another body is still a reuse
         self.assertEqual(self.new.call("POST", "/releases", {"package": "libz",
@@ -139,16 +146,21 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(rotated[0], 200)
         self.assertEqual(self.new.call("GET", "/deployments/d1", token="test-team-t1")[0], 401)
 
-        # and its own export (format 2) moves again
+        # and its own export (format 3) moves again
         status, raw, _ = self.new.raw("GET", "/_test/export")
         exported = body_of(raw)
-        self.assertEqual(exported["version"], 2)
+        self.assertEqual(exported["version"], 3)
         again = Service()
         try:
             self.assertEqual(again.call("POST", "/_test/import", exported)[0], 204)
             for (method, path, body, token, key), answer in sent:
                 self.assertEqual(self.send(again, method, path, body, token, key), answer,
                                  (path, key))
+            for path in PAST:        # the floor moves with it; day 5 came after the import
+                self.assertEqual(again.call("GET", f"{path}?as_of=3", token=OPS)[0], 422)
+                self.assertEqual(again.call("GET", f"{path}?as_of=4", token=OPS)[0], 200)
+                self.assertEqual(again.call("GET", f"{path}?as_of=5", token=OPS),
+                                 again.call("GET", path, token=OPS))
         finally:
             again.stop()
 
@@ -170,6 +182,182 @@ class Upgrade(unittest.TestCase):
             got = self.new.call("POST", "/_test/import", bad)
             self.assertEqual((got[0], got[1]["error"]["code"]), (422, "validation_failed"))
         # nothing changed: still the one-deployment reset
+        self.assertEqual(self.new.call("GET", "/deployments/d2", token=OPS)[0], 404)
+
+
+
+def without_via(answer):
+    status, body = answer
+    if isinstance(body, dict) and "exposures" in body:
+        body = {**body, "exposures": [{k: v for k, v in row.items() if k != "via"}
+                                      for row in body["exposures"]]}
+    return status, body
+
+
+@unittest.skipUnless((STAGE_2 / "app" / "__main__.py").exists(),
+                     "the stage-2 folder is not beside this one")
+class UpgradeFromStage2(unittest.TestCase):
+    """Stage 3 "Upgrades": a stage-2 export imports, repeats its answers, and carries on;
+    reads of the past start at the document's highest day."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = Service(env={"PYTHONDONTWRITEBYTECODE": "1"}, root=STAGE_2)
+        cls.new = Service()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.old.stop()
+        cls.new.stop()
+
+    send = Upgrade.send
+
+    def play(self):
+        self.old.reset(fleet(deployments=3))
+        sent = []
+
+        def keyed(method, path, body, token, key):
+            got = self.send(self.old, method, path, body, token, key)
+            sent.append(((method, path, body, token, key), got))
+            return got
+
+        for v in ("1.0.0", "1.1.0", "1.2.0"):
+            keyed("POST", "/releases", {"ecosystem": "wren", "package": "libz", "version": v,
+                                        "day": 0}, FEED, f"rel-wren-{v}")
+        for v in ("1.0", "1.1"):
+            keyed("POST", "/releases", {"ecosystem": "heron", "package": "foo", "version": v,
+                                        "day": 0}, FEED, f"rel-heron-{v}")
+        keyed("POST", "/releases", {"package": "abc", "version": "1.0.0", "day": 0}, FEED,
+              "rel-plain")
+        keyed("POST", "/advisories", {"advisory_id": "A1", "ecosystem": "wren",
+                                      "package": "libz",
+                                      "ranges": [{"introduced": None, "fixed": "1.2.0"}],
+                                      "severity": 80, "likelihood": 300, "day": 1}, FEED,
+              "adv-1")
+        keyed("POST", "/advisories", {"advisory_id": "A2", "ecosystem": "heron",
+                                      "package": "foo",
+                                      "ranges": [{"introduced": None, "fixed": "1.1"}],
+                                      "severity": 40, "likelihood": 10, "day": 1}, FEED,
+              "adv-2")
+        keyed("POST", "/deployments/d1/scans", {"day": 2, "packages": [
+            {"ecosystem": "wren", "package": "libz", "version": "1.0.0+b1"},
+            {"ecosystem": "heron", "package": "foo", "version": "1.0"},
+            {"package": "abc", "version": "1.0.0"}]}, SCANNER, "scan-d1")
+        keyed("POST", "/deployments/d2/scans", {"day": 2, "packages": [
+            {"ecosystem": "wren", "package": "libz", "version": "1.1.0"}]}, SCANNER, "scan-d2")
+        keyed("POST", "/yanks", {"ecosystem": "wren", "package": "libz", "version": "1.1.0",
+                                 "day": 2}, FEED, "yank")
+        keyed("POST", "/freezes", {"deployment_id": "d2", "from": 3, "until": 3, "day": 2},
+              OPS, "freeze")
+        keyed("POST", "/advisories/A2/exploited", {"day": 3}, FEED, "exploited")
+        keyed("POST", "/deployments/d1/changes", {"day": 3, "criticality": 5}, OPS, "change")
+        keyed("POST", "/tokens", {"team_id": "t1", "token": "test-team-t1-rotated", "day": 3},
+              OPS, "token-t1")
+        keyed("POST", "/releases", {"package": "abc", "version": "0.9.0", "day": 1}, FEED,
+              "rel-stale")                                                   # stored 409
+        keyed("POST", "/plans", {"day": 4, "slots": 2}, OPS, "plan-4")
+        return sent
+
+    def test_a_stage_2_export_imports_repeats_its_answers_and_carries_on(self):
+        sent = self.play()
+        statuses = {key: status for (_, _, _, _, key), (status, _) in sent}
+        self.assertEqual((statuses["rel-stale"], statuses["plan-4"], statuses["yank"]),
+                         (409, 201, 200))
+        status, raw, _ = self.old.raw("GET", "/_test/export")
+        self.assertEqual(status, 200)
+        document = body_of(raw)
+        self.assertEqual(document["version"], 2)
+        self.assertEqual(self.new.call("POST", "/_test/import", document)[0], 204)
+
+        # every stored answer comes back byte for byte: releases still without requires
+        for (method, path, body, token, key), answer in sent:
+            self.assertEqual(self.send(self.new, method, path, body, token, key), answer,
+                             (path, key))
+        for path in ("/exposures?limit=500", "/summary", "/deployments/d1", "/deployments/d2"):
+            self.assertEqual(without_via(self.new.call("GET", path, token=OPS)),
+                             self.old.call("GET", path, token=OPS), path)
+        # releases it imported require nothing, so each exposed package brings itself in
+        self.assertEqual({(r["package"], tuple(r["via"])) for r in
+                          self.new.call("GET", "/exposures", token=OPS)[1]["exposures"]},
+                         {("libz", ("libz",)), ("foo", ("foo",))})
+        # the past starts at the document's highest day, 4
+        for path in PAST:
+            for day in ("0", "3", "0003"):
+                self.assertEqual(self.new.call("GET", f"{path}?as_of={day}", token=OPS)[0], 422,
+                                 (path, day))
+            self.assertEqual(self.new.call("GET", f"{path}?as_of=4", token=OPS),
+                             self.new.call("GET", path, token=OPS), path)
+
+        # the quarter carries on with requirements
+        self.assertEqual(self.new.call("POST", "/releases", {
+            "ecosystem": "wren", "package": "api", "version": "1.0.0", "day": 5,
+            "requires": [{"package": "libz", "range": {"introduced": None,
+                                                       "fixed": "1.2.0"}}]}, FEED)[0], 201)
+        self.assertEqual(self.new.call("POST", "/deployments/d1/scans", {"day": 5, "packages": [
+            {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+            {"ecosystem": "wren", "package": "api", "version": "1.0.0"}]}, SCANNER)[0], 200)
+        rows = self.new.call("GET", "/exposures?deployment_id=d1", token=OPS)[1]["exposures"]
+        self.assertEqual([(r["package"], r["via"]) for r in rows], [("libz", ["api"])])
+        past = self.new.call("GET", "/exposures?deployment_id=d1&as_of=4",
+                             token=OPS)[1]["exposures"]
+        self.assertEqual([(r["package"], r["via"]) for r in past],
+                         [("libz", ["libz"]), ("foo", ["foo"])])
+        self.assertEqual(self.new.call("GET", "/deployments/d1?as_of=4",
+                                       token=OPS)[1]["deployment"]["last_scan_day"], 2)
+        # d1's libz cannot move: api 1.0.0 needs it below 1.2.0, and no api is newer. So a
+        # plan of three slots takes one, for d2, which runs no api
+        plan = self.new.call("POST", "/plans", {"day": 6, "slots": 3}, OPS)
+        self.assertEqual(plan[0], 201, plan)
+        self.assertEqual([(u["deployment_id"], u["package"], u["version"])
+                          for u in plan[1]["plan"]["upgrades"]], [("d2", "libz", "1.2.0")])
+
+        # its own export (format 3) keeps the floor, and moves again
+        exported = body_of(self.new.raw("GET", "/_test/export")[1])
+        self.assertEqual(exported["version"], 3)
+        self.assertEqual(exported["body"]["events"][1], {"type": "floor", "day": 4})
+        again = Service()
+        try:
+            self.assertEqual(again.call("POST", "/_test/import", exported)[0], 204)
+            for (method, path, body, token, key), answer in sent:
+                self.assertEqual(self.send(again, method, path, body, token, key), answer,
+                                 (path, key))
+            for path in PAST:
+                self.assertEqual(again.call("GET", f"{path}?as_of=3", token=OPS)[0], 422)
+                for day in (4, 5, 6):
+                    self.assertEqual(again.call("GET", f"{path}?as_of={day}", token=OPS),
+                                     self.new.call("GET", f"{path}?as_of={day}", token=OPS),
+                                     (path, day))
+        finally:
+            again.stop()
+
+    def test_forged_documents_are_refused(self):
+        self.play()
+        stage_2 = body_of(self.old.raw("GET", "/_test/export")[1])
+        self.assertEqual(self.new.call("POST", "/_test/import", stage_2)[0], 204)
+        own = body_of(self.new.raw("GET", "/_test/export")[1])
+        events = own["body"]["events"]
+        self.assertEqual(events[1], {"type": "floor", "day": 4})
+
+        def changed(document, change):
+            copy = json.loads(json.dumps(document))
+            change(copy["body"]["events"])
+            return signed(copy)
+
+        forged = [
+            changed(own, lambda e: e.append(e.pop(1))),                  # floor not first
+            changed(own, lambda e: e[1].update(day=9)),                  # after the last day
+            changed(own, lambda e: e.insert(1, {"type": "floor", "day": 2})),  # two floors
+            changed(own, lambda e: e[1].update(extra=1)),                # an unknown field
+            changed(own, lambda e: e[1].update(day=-1)),                 # not a day
+            changed(stage_2, lambda e: e.insert(1, {"type": "floor", "day": 4})),  # in stage 2
+            changed(stage_2, lambda e: next(x for x in e if x["type"] == "release").update(
+                requires=[{"package": "zz", "range": {"introduced": None, "fixed": None}}])),
+        ]
+        self.new.reset(fleet(deployments=1))
+        for number, bad in enumerate(forged):
+            got = self.new.call("POST", "/_test/import", bad)
+            self.assertEqual((got[0], got[1]["error"]["code"]), (422, "validation_failed"),
+                             number)
         self.assertEqual(self.new.call("GET", "/deployments/d2", token=OPS)[0], 404)
 
 

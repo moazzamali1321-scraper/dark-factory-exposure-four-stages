@@ -1,5 +1,5 @@
 """Daily patch plans (spec §1 rules 3–4, §10, §11, §14; stage 2 "Plans", "Yanked releases",
-"Freezes" and "A starting policy").
+"Freezes"; stage 3 "Plans" and "A starting policy").
 
 `plan` chooses the upgrades. `check` holds any list of upgrades to rules 3 and 4; every plan
 passes through it before it is recorded, including plans in an imported document.
@@ -10,27 +10,35 @@ upgrade that joins a group already in the plan costs no slot.
 
 **Allowed (rule 3).** A deployment whose windows include the plan's day and that is not
 frozen on it; a package it runs; a released, not yanked version newer than the one it runs;
-one upgrade per deployment and package; at most `slots` slots.
+one upgrade per deployment and package; at most `slots` slots. Stage 3: once a deployment's
+upgrades are carried out together, every requirement of an upgraded package holds, and every
+requirement on one (`broken`).
+
+**Rule 4 (stage 3).** Fewer than `slots` slots only when no set of upgrades of one deployment
+that rule 3 lets join the plan together would close an open exposure. `closing` searches for
+such a set exactly (see its docstring for why the search is complete and how it is pruned).
 
 Two policies:
-- "baseline" is stage 2's starting policy, exactly as written.
+- "baseline" is stage 3's starting policy, exactly as written (`starting`).
 - "horizon" (the default) values an upgrade by the loss it avoids until the deployment's next
   plannable day (§11 weights over those days, counting a future overdue factor and the
   advisory's per-mille exploitation likelihood). It fills slots greedily with the option of
-  highest value: a plain upgrade, or a group of non-plain upgrades of one package to one
-  version, valued over every deployment that gains from it. Upgrades that join a chosen group
-  are free and are added while they gain. The plan returned is the better of the horizon plan
-  and the baseline plan by that same value, so it is never below the starting policy by the
-  model. Whatever slots remain go to any upgrade that would close an exposure, so rule 4
-  holds.
+  highest value, keeping each upgrade rule 3 allows: a plain upgrade, or a group of
+  non-plain upgrades of one package to one version, valued over every deployment that gains
+  from it. Upgrades that join a chosen group are free and are added while they gain.
+  Whatever slots remain go to the fewest-upgrade sets that close an exposure, so rule 4
+  holds. The plan returned is the better of that plan and the starting policy's (with the
+  same free joins) by that same value, so it is never below the starting policy by the
+  model.
 
 Speed: a package's plannable (released, not yanked) versions are cut into *segments*, runs of
-consecutive versions inside exactly the same advisories. Every version in a segment closes and
-opens the same exposures, so only the oldest usable version of a segment is a candidate.
+consecutive versions inside exactly the same advisories, for valuing upgrades. The caches of
+one plan request (`Ctx`) are dropped when its `check` ends.
 """
 from __future__ import annotations
 
 import bisect
+import heapq
 import os
 
 from . import versions
@@ -309,30 +317,416 @@ class Values:
         return total
 
 
+# --- stage 3: plans being built, requirements and closing sets --------------------------
+
+class Ctx:
+    """Caches for one plan request: created when the request starts, shared with `check`
+    of the same plan, and dropped when that check ends. Releases, yanks and scans cannot
+    change in between, so nothing here outlives the state it was computed from."""
+
+    def __init__(self, state, day: int):
+        self.state, self.day = state, day
+        self.stamp = (state.changes, day)
+        self.keys: dict = {}            # (ecosystem, text) -> version key
+        self.wanted: dict = {}          # (pkg, text) -> [(required pkg, (low, high))]
+        self.newer: dict = {}           # (pkg, running text) -> [(key, text)], oldest first
+        self.closes: dict = {}          # (pkg, running, advisory) -> [(key, text)]
+        self.none: set = set()          # (deployment, advisory, fixed moves): no set, ever
+        self.found: dict = {}           # full search key -> result
+        self.pruned = False             # whether the last search that found nothing pruned
+        self.reverse: dict = {}         # deployment -> {pkg: [(holder, range)]}
+        self.running_keys: dict = {}    # deployment -> frozenset of what it runs
+        self.ranges: dict | None = None # pkg -> every range any release requires of it
+        self.shapes: dict = {}          # (pkg, version key) -> its shape in closing()
+
+    def key(self, ecosystem: str, text: str) -> tuple:
+        found = self.keys.get((ecosystem, text))
+        if found is None:
+            found = self.keys[(ecosystem, text)] = versions.key(ecosystem, text)
+        return found
+
+    def needs(self, pkg: tuple, text: str) -> list:
+        found = self.wanted.get((pkg, text))
+        if found is None:
+            found = self.wanted[(pkg, text)] = self.state.needs(pkg, text)
+        return found
+
+    def alike(self, deployment_id: str) -> frozenset:
+        """What the deployment runs, as a key shared by deployments that run the same."""
+        found = self.running_keys.get(deployment_id)
+        if found is None:
+            found = self.running_keys[deployment_id] = frozenset(
+                self.state.deployments[deployment_id]["packages"].items())
+        return found
+
+    def required_by(self, deployment_id: str) -> dict:
+        """The requirements on each package the deployment runs, of the releases the other
+        packages run now: {pkg: [(holder, range)]}."""
+        found = self.reverse.get(deployment_id)
+        if found is None:
+            found = self.reverse[deployment_id] = {}
+            running = self.state.deployments[deployment_id]["packages"]
+            for holder, text in running.items():
+                for dep, wanted in self.needs(holder, text):
+                    if dep in running:
+                        found.setdefault(dep, []).append((holder, wanted))
+        return found
+
+    def ranges_on(self, pkg: tuple) -> list:
+        """Every distinct range that any release, of any package, requires of `pkg`."""
+        if self.ranges is None:
+            found: dict = {}
+            for releases in self.state.releases.values():
+                for release in releases.values():
+                    for dep, wanted in release["needs"]:
+                        found.setdefault(dep, {})[wanted] = None
+            self.ranges = {dep: list(wanted) for dep, wanted in found.items()}
+        return self.ranges.get(pkg, [])
+
+    def newer_than(self, pkg: tuple, running: str) -> list:
+        """Rule 3: released, not yanked versions newer than `running`, oldest first."""
+        found = self.newer.get((pkg, running))
+        if found is None:
+            cache = self.state.option_cache.setdefault(pkg, {})
+            found = cache.get(("newer", running))
+            if found is None:
+                targets = self.state.targets.get(pkg, [])
+                first = bisect.bisect_right(targets, (self.key(pkg[0], running), HIGHEST))
+                found = cache[("newer", running)] = targets[first:]
+            self.newer[(pkg, running)] = found
+        return found
+
+    def targets(self, deployment_id: str, advisory_id: str, pkg: tuple) -> list:
+        """The versions an upgrade may move to that close the exposure, oldest first."""
+        running = _running(self.state, deployment_id, pkg)
+        found = self.closes.get((pkg, running, advisory_id))
+        if found is None:
+            # Kept with the package's segments, which a release, yank or advisory drops.
+            cache = self.state.option_cache.setdefault(pkg, {})
+            found = cache.get(("closes", running, advisory_id))
+            if found is None:
+                state = self.state
+                targets = state.targets.get(pkg, [])
+                first = bisect.bisect_right(targets, (self.key(pkg[0], running), HIGHEST))
+                cut = segments(state, pkg)
+                found = []
+                for k, (start, members) in enumerate(cut):
+                    end = cut[k + 1][0] if k + 1 < len(cut) else len(targets)
+                    if end > first and advisory_id not in members:
+                        found.extend(targets[max(start, first):end])
+                cache[("closes", running, advisory_id)] = found
+            self.closes[(pkg, running, advisory_id)] = found
+        return found
+
+
+def context(state, day: int) -> Ctx:
+    """The plan request's caches: those of a plan just made for `day`, or new ones."""
+    ctx = getattr(state, "plan_ctx", None)
+    if ctx is None or ctx.stamp != (state.changes, day):
+        ctx = state.plan_ctx = Ctx(state, day)
+    return ctx
+
+
+class Plan:
+    """A plan as it is built: its upgrades, the moves per deployment and the groups taken."""
+
+    def __init__(self, slots: int, ctx: Ctx):
+        self.slots, self.ctx = slots, ctx
+        self.upgrades: list = []
+        self.moves: dict = {}           # deployment -> {pkg: (key, text)}
+        self.wants: dict = {}           # deployment -> {pkg: [(moved holder, range)]}
+        self.groups: dict = {}          # non-plain pkg -> {version key}
+        self.used = 0
+
+    def cost(self, pkg: tuple, at: tuple) -> int:
+        """The slots one more upgrade of `pkg` to `at` takes."""
+        return 0 if pkg[0] != PLAIN and at in self.groups.get(pkg, ()) else 1
+
+    def add(self, deployment_id: str, pkg: tuple, at: tuple, text: str) -> bool:
+        """Add an upgrade; True when it starts a new non-plain group."""
+        self.used += self.cost(pkg, at)
+        fresh = pkg[0] != PLAIN and at not in self.groups.get(pkg, ())
+        if pkg[0] != PLAIN:
+            self.groups.setdefault(pkg, set()).add(at)
+        self.moves.setdefault(deployment_id, {})[pkg] = (at, text)
+        wants = self.wants.setdefault(deployment_id, {})
+        for dep, wanted in self.ctx.needs(pkg, text):
+            wants.setdefault(dep, []).append((pkg, wanted))
+        self.upgrades.append(_upgrade(deployment_id, pkg, text))
+        return fresh
+
+    def moved(self, deployment_id: str, extra=None) -> dict:
+        """The deployment's moves as {pkg: text}, with `extra` ({pkg: (key, text)})."""
+        out = {pkg: text for pkg, (_, text) in self.moves.get(deployment_id, {}).items()}
+        for pkg, (_, text) in (extra or {}).items():
+            out[pkg] = text
+        return out
+
+
+def broken(ctx: Ctx, deployment_id: str, moves: dict):
+    """Stage 3 rule 3: once the deployment's `moves` ({pkg: text}) are carried out, the
+    first requirement of or on a moved package that does not hold, as (holder, required
+    pkg, range), or None. Requirements between packages that do not move are not examined.
+    Moved packages are taken in package order."""
+    return next(failures(ctx, deployment_id, moves), None)
+
+
+def failures(ctx: Ctx, deployment_id: str, moves: dict):
+    """Every requirement `broken` examines that does not hold, in its order."""
+    base = ctx.state.deployments[deployment_id]["packages"]
+    reverse = ctx.required_by(deployment_id)
+    for pkg in sorted(moves):
+        text = moves[pkg]
+        for dep, wanted in ctx.needs(pkg, text):
+            have = moves.get(dep, base.get(dep))
+            if have is None or not _inside(ctx.key(dep[0], have), (wanted,)):
+                yield pkg, dep, wanted
+        at = None
+        for holder, wanted in reverse.get(pkg, ()):
+            if holder in moves:
+                continue                    # its new release's requirements are checked
+            if at is None:
+                at = ctx.key(pkg[0], text)
+            if not _inside(at, (wanted,)):
+                yield holder, pkg, wanted
+
+
+def allows(ctx: Ctx, plan: Plan, deployment_id: str, pkg: tuple, at: tuple, text: str) -> bool:
+    """Whether rule 3 lets one upgrade join `plan`, which rule 3 already allows. The caller
+    has already chosen a released, not yanked version newer than the running one on a
+    plannable deployment.
+
+    Only requirements that involve the new upgrade can newly fail: those of its release,
+    and those on its package, from a moved package's new release or a package left as it
+    is. Every other requirement examined is examined, and holds, already."""
+    mine = plan.moves.get(deployment_id, {})
+    if pkg in mine or plan.used + plan.cost(pkg, at) > plan.slots:
+        return False
+    base = ctx.state.deployments[deployment_id]["packages"]
+    for dep, wanted in ctx.needs(pkg, text):
+        moved = mine.get(dep)
+        have = moved[0] if moved is not None else \
+            (ctx.key(dep[0], base[dep]) if dep in base else None)
+        if have is None or not _inside(have, (wanted,)):
+            return False
+    for holder, wanted in ctx.required_by(deployment_id).get(pkg, ()):
+        if holder not in mine and not _inside(at, (wanted,)):
+            return False
+    for _, wanted in plan.wants.get(deployment_id, {}).get(pkg, ()):
+        if not _inside(at, (wanted,)):
+            return False
+    return True
+
+
+def closing(ctx: Ctx, plan: Plan, deployment_id: str, advisory_id: str, pkg: tuple,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+            fewest: bool = False):
+    """Stage 3 rule 4: a set of upgrades of one deployment that rule 3 lets join `plan`
+    together and that moves `pkg` to a version closing the exposure, as [(pkg, key, text)],
+    or None. Packages the plan already moves there stay fixed.
+
+    Exact: while a requirement is broken, any valid set must mend the first one either by
+    moving the required package to a newer version inside the range or by moving the
+    requiring package to any newer version, each package at most once; slots only grow as a
+    set does, so a set over them is pruned. Visited sets are memoised. With `fewest`, sets
+    are tried by size (iterative deepening), so the one returned has the fewest upgrades."""
+    state = ctx.state
+    running = state.deployments[deployment_id]["packages"]
+    fixed = plan.moves.get(deployment_id, {})
+    if pkg in fixed or pkg not in running:
+        return None
+    targets = ctx.targets(deployment_id, advisory_id, pkg)
+    if not targets:
+        return None
+    moves = frozenset((p, at) for p, (at, _) in fixed.items())
+    ctx.pruned = False
+    free = plan.slots - plan.used
+    if free <= 0 and (pkg[0] == PLAIN or not any(
+            at in plan.groups.get(pkg, ()) for at, _ in targets)):
+        ctx.pruned = True                   # the exposed package's move alone is too dear
+        return None
+    # The search reads only what the deployment runs, the plan's moves there, the
+    # advisory, the free slots and the groups: deployments alike in those share results.
+    alike = ctx.alike(deployment_id)
+    if (alike, advisory_id, moves) in ctx.none:
+        return None
+    taken = frozenset((p, at) for p in running if p[0] != PLAIN
+                      for at in plan.groups.get(p, ()))
+    memo = (alike, advisory_id, moves, free, taken)
+    if (memo, None) in ctx.found:
+        ctx.pruned = True
+        return None
+    if (memo, fewest) in ctx.found:
+        return ctx.found[(memo, fewest)]
+
+    base = plan.moved(deployment_id)
+    flags = {"pruned": False, "capped": False}
+    shapes = ctx.shapes
+
+    def shape(p, at, text):
+        """What the rest of the search can tell about moving `p` to this version, but for
+        its slot cost: its requirements, and whether each range any release requires of
+        `p` holds for it. Versions of one shape succeed or fail alike at equal cost, and a
+        dearer one fails wherever a cheaper one does (costs only add up to prune). So at
+        a branch, versions of a shape are tried cheapest first, and once one has failed,
+        those costing as much or more are not tried."""
+        found = shapes.get((p, at))
+        if found is None:
+            found = shapes[(p, at)] = (p, tuple(ctx.needs(p, text)),
+                                       tuple(_inside(at, (w,)) for w in ctx.ranges_on(p)))
+        return found
+
+    def ordered(choices):
+        """`choices` [(p, key, text)] with each shape's versions together, at the place of
+        its first, cheapest first, as (shape, cost, p, key, text)."""
+        first: dict = {}
+        out = []
+        for index, (p, at, text) in enumerate(choices):
+            kind = shape(p, at, text)
+            cost = plan.cost(p, at)
+            out.append((first.setdefault(kind, index), cost, index, kind, p, at, text))
+        out.sort()
+        return [(kind, cost, p, at, text) for _, cost, _, kind, p, at, text in out]
+
+    lists: dict = {}
+
+    def branches(holder, dep, wanted, chosen):
+        """The ways to mend a broken requirement, ordered: move the required package into
+        the range, or the holder to any newer version (each only if it may still move)."""
+        movable_dep = dep in running and dep not in fixed and dep not in chosen
+        movable_holder = holder not in fixed and holder not in chosen
+        memo_key = (holder, dep, wanted, movable_dep, movable_holder)
+        found = lists.get(memo_key)
+        if found is None:
+            choices = []
+            if movable_dep:
+                choices += [(dep, at, text) for at, text in ctx.newer_than(dep, running[dep])
+                            if _inside(at, (wanted,))]
+            if movable_holder:
+                choices += [(holder, at, text)
+                            for at, text in ctx.newer_than(holder, running[holder])]
+            found = lists[memo_key] = ordered(choices)
+        return found
+
+    def tried(kind, cost, failed):
+        """Whether a version of this shape costing no more has already failed here."""
+        low = failed.get(kind)
+        return low is not None and low <= cost
+
+    reverse = ctx.required_by(deployment_id)
+    fixed_wants = plan.wants.get(deployment_id, {})
+
+    def after(problems, now, moved):
+        """The failing requirements once `moved` joins the moves `now` (which has it):
+        those not involving it stay as they were; those of it, and on it, are checked."""
+        out = [f for f in problems if f[0] != moved and f[1] != moved]
+        text = now[moved]
+        for dep, wanted in ctx.needs(moved, text):
+            have = now.get(dep, running.get(dep))
+            if have is None or not _inside(ctx.key(dep[0], have), (wanted,)):
+                out.append((moved, dep, wanted))
+        at = ctx.key(moved[0], text)
+        for holder, wanted in fixed_wants.get(moved, ()):     # the plan's own moves
+            if not _inside(at, (wanted,)):
+                out.append((holder, moved, wanted))
+        for holder, held in now.items():                     # the set's moves
+            if holder == moved or holder in fixed:
+                continue
+            for dep, wanted in ctx.needs(holder, held):
+                if dep == moved and not _inside(at, (wanted,)):
+                    out.append((holder, moved, wanted))
+        for holder, wanted in reverse.get(moved, ()):
+            if holder not in now and not _inside(at, (wanted,)):
+                out.append((holder, moved, wanted))
+        return out
+
+    def search(chosen: dict, cost: int, cap, seen: set, now: dict, problems: list):
+        ident = frozenset((p, at) for p, (at, _) in chosen.items())
+        if ident in seen:
+            return None
+        seen.add(ident)
+        if cost > free:
+            flags["pruned"] = True
+            return None
+        if not problems:
+            return chosen
+        # A broken requirement whose required package cannot move any more (fixed, in the
+        # set, or not run) is mended only by moving its holder: so that holder must move,
+        # and if it cannot, no set grows from here. Each such holder adds one upgrade at
+        # least, a bound on the set's size the cap can prune on.
+        forced = set()
+        for holder, dep, _ in problems:
+            if dep in fixed or dep in chosen or dep not in running:
+                if holder in fixed or holder in chosen:
+                    return None
+                forced.add(holder)
+        if cap is not None and len(chosen) + max(1, len(forced)) > cap:
+            flags["capped"] = True
+            return None
+        holder, dep, wanted = problems[0]
+        failed: dict = {}
+        for kind, extra, p, at, text in branches(holder, dep, wanted, chosen):
+            if tried(kind, extra, failed):
+                continue
+            moved = {**now, p: text}
+            found = search({**chosen, p: (at, text)}, cost + extra, cap, seen, moved,
+                           after(problems, moved, p))
+            if found is not None:
+                return found
+            failed[kind] = min(extra, failed.get(kind, extra))
+        return None
+
+    def run(cap):
+        seen: set = set()
+        failed: dict = {}
+        for kind, extra, _, at, text in ordered([(pkg, at, text) for at, text in targets]):
+            if tried(kind, extra, failed):
+                continue
+            moved = {**base, pkg: text}
+            found = search({pkg: (at, text)}, extra, cap, seen, moved,
+                           after([], moved, pkg))
+            if found is not None:
+                return found
+            failed[kind] = min(extra, failed.get(kind, extra))
+        return None
+
+    found = run(None)
+    if found is not None and fewest and len(found) > 1:
+        # some set exists: the first of the fewest upgrades, trying sizes upwards
+        for cap in range(1, len(found) + 1):
+            smallest = run(cap)
+            if smallest is not None:
+                found = smallest
+                break
+    if found is None:
+        if flags["pruned"]:
+            ctx.pruned = True
+            ctx.found[(memo, None)] = None
+        else:
+            ctx.none.add((alike, advisory_id, moves))
+        return None
+    result = [(p, at, text) for p, (at, text) in found.items()]
+    ctx.found[(memo, fewest)] = result
+    return result
+
+
 # --- the starting policy ---------------------------------------------------------------
 
-def _baseline(state, day: int, slots: int, pairs: dict) -> list[dict]:  # pylint: disable=too-many-locals
-    """Stage 2's starting policy: §14's walk, with each exposure given the oldest version
-    that closes it and keeps the plan within `slots` slots, to the end of the list.
-
-    The walk is done in two phases with the same result as one walk over every exposure.
-    While a slot is free, every exposure met for a pair without an upgrade gets one, so only
-    each pair's heaviest closable exposure is ever met: phase 1 walks those. Once the slots
-    are taken, only a version already in the plan fits, and the groups no longer change, so
-    each remaining pair is settled on its own (phase 2): its closable exposures in walk order,
-    the first that a group's version closes getting the oldest such version."""
-    factor: dict = {}                       # advisory -> severity x exploited factor on day
-
-    def listed(deployment_id, pkg, held):
-        """The pair's closable exposures as walk entries (-weight, deployment, advisory,
-        package), and its version choices."""
-        choices = closers(state, pkg, _running(state, deployment_id, pkg), held)
-        if not choices:
-            return [], choices
+def entries(ctx: Ctx, day: int, pairs: dict) -> list:
+    """§14's list: open exposures on deployments plannable on `day` that some version
+    closes, heaviest first by §11 weight on `day`, then in §9 order. Entries are
+    (-weight, deployment, advisory, package)."""
+    state, out, factor = ctx.state, [], {}
+    closes = ctx.closes
+    for (deployment_id, pkg), held in pairs.items():
+        running = _running(state, deployment_id, pkg)
         criticality = state.deployments[deployment_id]["criticality"]
         open_here = state.open[deployment_id]
-        out = []
-        for advisory_id in frozenset().union(*(closed for _, _, _, closed, _ in choices)):
+        for advisory_id in held:
+            targets = closes.get((pkg, running, advisory_id))
+            if targets is None:
+                targets = ctx.targets(deployment_id, advisory_id, pkg)
+            if not targets:
+                continue
             f = factor.get(advisory_id)
             if f is None:
                 advisory = state.advisories[advisory_id]
@@ -340,59 +734,156 @@ def _baseline(state, day: int, slots: int, pairs: dict) -> list[dict]:  # pylint
                     advisory["exploited_day"] <= day
                 f = factor[advisory_id] = advisory["severity"] * \
                     (EXPLOITED_FACTOR if exploited else 1)
-            # §11 weight on the plan's day
+            # §11 weight on the plan's day, as `weight` has it
             heavy = criticality * f * (OVERDUE_FACTOR
                                        if day > open_here[advisory_id]["fix_by"] else 1)
             out.append((-heavy, deployment_id, advisory_id, pkg))
-        return out, choices
+    out.sort()
+    return out
 
-    tops = []
-    for (deployment_id, pkg), held in pairs.items():
-        entries, choices = listed(deployment_id, pkg, held)
-        if entries:
-            tops.append((min(entries), choices))
-    tops.sort(key=lambda top: top[0])
 
-    upgrades, used = [], 0
-    groups: dict = {}                       # non-plain pkg -> {version key: (text, members)}
-    rest = len(tops)
-    for index, ((_, deployment_id, advisory_id, pkg), choices) in enumerate(tops):
-        if used >= slots:
-            rest = index
+def _single(ctx: Ctx, plan: Plan, entry: tuple):
+    """§14 with stage 3's change: the oldest version that closes the exposure and that
+    rule 3 lets join the plan as one upgrade, as (key, text), or None."""
+    _, deployment_id, advisory_id, pkg = entry
+    if pkg in plan.moves.get(deployment_id, ()):
+        return None
+    full = plan.used >= plan.slots
+    if full and pkg[0] == PLAIN:
+        return None
+    for at, text in ctx.targets(deployment_id, advisory_id, pkg):
+        if full and at not in plan.groups.get(pkg, ()):
+            continue
+        if allows(ctx, plan, deployment_id, pkg, at, text):
+            return at, text
+    return None
+
+
+def starting(ctx: Ctx, slots: int, listed: list) -> Plan:  # pylint: disable=too-many-locals,too-many-branches
+    """Stage 3's starting policy. A walk goes down the list once, adding for each exposure
+    the oldest version that closes it and that rule 3 allows. When a walk adds an upgrade,
+    walk again. When it adds nothing, add the fewest-upgrade set that would close the first
+    exposure some set closes, and walk again. Stop when there is none.
+
+    Exact but faster than walking everything again: an exposure found not addable stays so
+    until its deployment gains an upgrade or, when it was tried with every slot taken, its
+    package gains a new group (slots are only ever used up; with a slot free, a failure is
+    rule 3's requirements, which only the deployment's moves change). So a walk only
+    revisits entries "dirtied" since they failed: those after the current position in this
+    walk, the rest in the next."""
+    plan = Plan(slots, ctx)
+    by_deployment: dict = {}                     # deployment -> entries that failed since
+    by_package: dict = {}                        # pkg -> entries that failed, slots full
+    order = list(range(len(listed)))             # this walk's entries to try, in order
+    now: list = []                               # heap: entries dirtied ahead in this walk
+    later: set = set()                           # the next walk's
+    pending = bytearray(b"\x01") * len(listed)   # queued in this walk
+    failed: dict = {}                            # entry -> (deployment stamp, pruned, sum)
+    stamp: dict = {}                             # deployment -> upgrades added on it
+    group_stamp: dict = {}                       # pkg -> groups started
+
+    moves = plan.moves
+
+    def dirty(deployment_id, pkg, fresh, position):
+        marked = by_deployment.pop(deployment_id, [])
+        if fresh:
+            marked += by_package.pop(pkg, [])
+        full = plan.used >= slots
+        for j in marked:
+            entry = listed[j]
+            if entry[3] in moves.get(entry[1], ()) or (full and entry[3][0] == PLAIN):
+                continue                         # it can never be added on its own again
+            if j > position and not pending[j]:
+                pending[j] = 1
+                heapq.heappush(now, j)
+            elif j <= position:
+                later.add(j)
+
+    def add(deployment_id, pkg, at, text, position):
+        fresh = plan.add(deployment_id, pkg, at, text)
+        stamp[deployment_id] = stamp.get(deployment_id, 0) + 1
+        if fresh:
+            group_stamp[pkg] = group_stamp.get(pkg, 0) + 1
+        dirty(deployment_id, pkg, fresh, position)
+
+    groups, heappop = plan.groups, heapq.heappop
+    while True:
+        added, pointer, size = False, 0, len(order)
+        while pointer < size or now:
+            if now and (pointer >= size or now[0] < order[pointer]):
+                index = heappop(now)
+            else:
+                index = order[pointer]
+                pointer += 1
+            if not pending[index]:
+                continue
+            pending[index] = 0
+            entry = listed[index]
+            deployment_id, pkg = entry[1], entry[3]
+            mine = moves.get(deployment_id)
+            if mine is not None and pkg in mine:
+                continue
+            if plan.used >= slots:
+                if pkg[0] == PLAIN:
+                    continue
+                if pkg not in groups:
+                    # Only a new group of its package can let it join: a move on its
+                    # deployment cannot make a slot free.
+                    by_package.setdefault(pkg, []).append(index)
+                    continue
+            choice = _single(ctx, plan, entry)
+            if choice is not None:
+                add(deployment_id, pkg, choice[0], choice[1], index)
+                added = True
+                continue
+            by_deployment.setdefault(deployment_id, []).append(index)
+            if plan.used >= slots:
+                by_package.setdefault(pkg, []).append(index)
+        if added:
+            order = sorted(later)
+            for j in order:
+                pending[j] = 1
+            later = set()
+            continue
+        made = None
+        for index, entry in enumerate(listed):
+            _, deployment_id, advisory_id, pkg = entry
+            if pkg in plan.moves.get(deployment_id, ()):
+                continue
+            if plan.used >= slots and (pkg[0] == PLAIN or pkg not in plan.groups):
+                continue                    # no set moving it can cost nothing
+            running = ctx.state.deployments[deployment_id]["packages"]
+            seen = failed.get(index)
+            if seen is not None and seen[0] == stamp.get(deployment_id, 0) and \
+                    (not seen[1] or seen[2] == sum(group_stamp.get(p, 0) for p in running)):
+                continue
+            found = closing(ctx, plan, deployment_id, advisory_id, pkg, fewest=True)
+            if found is None:
+                failed[index] = (stamp.get(deployment_id, 0), ctx.pruned,
+                                 sum(group_stamp.get(p, 0) for p in running)
+                                 if ctx.pruned else 0)
+                continue
+            made = (index, deployment_id, found)
             break
-        # a slot is free, so the oldest version that closes it always fits
-        at, text, members, _, _ = next(c for c in choices if advisory_id in c[3])
-        if pkg[0] == PLAIN or at not in groups.get(pkg, {}):
-            used += 1
-            if pkg[0] != PLAIN:
-                groups.setdefault(pkg, {})[at] = (text, members)
-        upgrades.append(_upgrade(deployment_id, pkg, text))
-
-    for (_, deployment_id, _, pkg), _ in tops[rest:]:
-        if pkg[0] == PLAIN or pkg not in groups:
-            continue
-        at_running = versions.key(pkg[0], _running(state, deployment_id, pkg))
-        newer = sorted((at, text, members) for at, (text, members) in groups[pkg].items()
-                       if at_running < at)
-        if not newer:
-            continue
-        for _, _, advisory_id, _ in sorted(listed(deployment_id, pkg,
-                                                  pairs[(deployment_id, pkg)])[0]):
-            text = next((t for _, t, members in newer if advisory_id not in members), None)
-            if text is not None:
-                upgrades.append(_upgrade(deployment_id, pkg, text))
-                break
-    return upgrades
+        if made is None:
+            return plan
+        index, deployment_id, found = made
+        for pkg, at, text in found:
+            add(deployment_id, pkg, at, text, len(listed))
+        order = sorted(later)
+        for j in order:
+            pending[j] = 1
+        later = set()
 
 
 # --- the horizon policy ----------------------------------------------------------------
 
-def _horizon(state, slots: int, pairs: dict, values: Values) -> tuple[list[dict], float]:
+def _horizon(state, pairs: dict, values: Values) -> list:
     """Each pair finds its best target by value. A plain pair is an option of one slot. The
     non-plain pairs of one package whose best targets lie in the same segment form one group,
     an option of one slot worth the sum of their values, at the newest of their targets so
-    that it is newer than what each of them runs. The options of highest value fill the
-    slots. Returns the upgrades and their value."""
+    that it is newer than what each of them runs. Returns the options, highest value first,
+    as lists of upgrades."""
     chosen = []                                 # (value, order, [upgrades])
     groups: dict = {}                           # (pkg, segment members) -> [value, key, text, ids]
     for (deployment_id, pkg), held in pairs.items():
@@ -420,8 +911,23 @@ def _horizon(state, slots: int, pairs: dict, values: Values) -> tuple[list[dict]
     for (pkg, _), (value, _, text, ids) in groups.items():
         chosen.append((value, len(chosen), [_upgrade(d, pkg, text) for d in ids]))
     chosen.sort(key=lambda option: (-option[0], option[1]))
-    return ([u for _, _, made in chosen[:slots] for u in made],
-            sum(value for value, _, _ in chosen[:slots]))
+    return [made for _, _, made in chosen]
+
+
+def _assemble(ctx: Ctx, slots: int, options: list) -> Plan:
+    """Fill a plan with the options in order, keeping each upgrade that rule 3 allows."""
+    plan = Plan(slots, ctx)
+    for made in options:
+        if plan.used >= slots and all(plan.cost((u["ecosystem"], u["package"]),
+                                                ctx.key(u["ecosystem"], u["version"]))
+                                      for u in made):
+            continue
+        for u in made:
+            pkg = (u["ecosystem"], u["package"])
+            at = ctx.key(pkg[0], u["version"])
+            if allows(ctx, plan, u["deployment_id"], pkg, at, u["version"]):
+                plan.add(u["deployment_id"], pkg, at, u["version"])
+    return plan
 
 
 POLICIES = ("baseline", "horizon")
@@ -435,40 +941,45 @@ def policy_name() -> str:
 def plan(state, day: int, slots: int) -> list[dict]:
     """The day's upgrades under the configured policy. Recording the plan (`State.apply`)
     holds them to rules 3 and 4 with `check`."""
+    ctx = context(state, day)
     pairs = _pairs(state, day)
-    baseline = _baseline(state, day, slots, pairs)
+    listed = entries(ctx, day, pairs)
+    floor = starting(ctx, slots, listed)
     if policy_name() == "baseline":
-        return _complete(state, slots, pairs, baseline)
+        return floor.upgrades
     # Both candidates are completed for rule 4 before they are compared: completing can
     # add upgrades that close an exposure but are worth less than nothing.
     values = Values(state, day)
-    chosen, worth = _horizon(state, slots, pairs, values)
-    horizon, joined = _join(state, pairs, chosen, values)
-    floor, floor_joined = _join(state, pairs, baseline, values)
-    horizon_done = _complete(state, slots, pairs, horizon)
-    floor_done = _complete(state, slots, pairs, floor)
-    horizon_worth = worth + joined + values.of_plan(horizon_done[len(horizon):], pairs)
-    floor_worth = values.of_plan(baseline, pairs) + floor_joined + \
-        values.of_plan(floor_done[len(floor):], pairs)
-    return horizon_done if horizon_worth >= floor_worth else floor_done
+    horizon = _assemble(ctx, slots, _horizon(state, pairs, values))
+    _join(ctx, pairs, horizon, values)
+    _complete(ctx, horizon, listed)
+    floor_plus = _rebuild(ctx, slots, floor.upgrades)
+    _join(ctx, pairs, floor_plus, values)
+    _complete(ctx, floor_plus, listed)
+    horizon_worth = values.of_plan(horizon.upgrades, pairs)
+    floor_worth = values.of_plan(floor_plus.upgrades, pairs)
+    return horizon.upgrades if horizon_worth >= floor_worth else floor_plus.upgrades
 
 
-def _join(state, pairs: dict, upgrades: list, values: Values) -> tuple[list, float]:
-    """Add free upgrades: a deployment joins a group already in the plan when that closes
-    one of its exposures and gains. Returns the upgrades and the value added."""
-    upgrades, added = list(upgrades), 0.0
-    done = {(u["deployment_id"], (u["ecosystem"], u["package"])) for u in upgrades}
-    groups: dict = {}
+def _rebuild(ctx: Ctx, slots: int, upgrades: list) -> Plan:
+    plan_ = Plan(slots, ctx)
     for u in upgrades:
-        if u["ecosystem"] != PLAIN:
-            pkg = (u["ecosystem"], u["package"])
-            groups.setdefault(pkg, {})[versions.key(pkg[0], u["version"])] = u["version"]
+        pkg = (u["ecosystem"], u["package"])
+        plan_.add(u["deployment_id"], pkg, ctx.key(pkg[0], u["version"]), u["version"])
+    return plan_
+
+
+def _join(ctx: Ctx, pairs: dict, plan_: Plan, values: Values) -> None:
+    """Add free upgrades: a deployment joins a group already in the plan when rule 3 allows
+    it, that closes one of its exposures, and it gains."""
+    state = ctx.state
     for (deployment_id, pkg), held in pairs.items():
-        if (deployment_id, pkg) in done or pkg not in groups:
+        if pkg[0] == PLAIN or pkg not in plan_.groups or \
+                pkg in plan_.moves.get(deployment_id, ()):
             continue
-        running = versions.key(pkg[0], _running(state, deployment_id, pkg))
+        running = ctx.key(pkg[0], _running(state, deployment_id, pkg))
         best = None
-        for at, text in groups[pkg].items():
+        for at in sorted(plan_.groups[pkg]):
             if not running < at:
                 continue
             members = values.members_at(pkg, at)
@@ -476,64 +987,39 @@ def _join(state, pairs: dict, upgrades: list, values: Values) -> tuple[list, flo
                 continue
             gain = values.gain(deployment_id, held, members)
             if gain > 0 and (best is None or gain > best[0]):
-                best = (gain, text)
-        if best is not None:
-            upgrades.append(_upgrade(deployment_id, pkg, best[1]))
-            done.add((deployment_id, pkg))
-            added += best[0]
-    return upgrades, added
-
-
-def _first_closer(state, deployment_id: str, pkg: tuple, held: frozenset):
-    """The oldest plannable newer version that closes one of `held`, or None."""
-    return next((text for _, text, members in
-                 options(state, pkg, _running(state, deployment_id, pkg))
-                 if held - members), None)
-
-
-def _free_closer(state, deployment_id: str, pkg: tuple, held: frozenset, groups: set):
-    """The oldest version of a group already in the plan that is newer than what the
-    deployment runs and closes one of `held`, or None."""
-    running = versions.key(pkg[0], _running(state, deployment_id, pkg))
-    found = sorted(g[3] for g in groups
-                   if g[0] == "group" and (g[1], g[2]) == pkg and running < g[3]
-                   and held - members_of(state, pkg, g[3]))
-    if not found:
-        return None
-    return state.releases[pkg][found[0]]["version"]
-
-
-def _complete(state, slots: int, pairs: dict, upgrades: list) -> list:
-    """Rule 4: while slots remain, add an upgrade for any pair one could close, preferring
-    a free one."""
-    upgrades = list(upgrades)
-    done = {(u["deployment_id"], (u["ecosystem"], u["package"])) for u in upgrades}
-    groups = {group_of(u) for u in upgrades}
-    for (deployment_id, pkg), held in pairs.items():
-        if len(groups) >= slots:
-            break
-        if (deployment_id, pkg) in done:
+                best = (gain, at)
+        if best is None:
             continue
-        text = None
-        if pkg[0] != PLAIN:
-            text = _free_closer(state, deployment_id, pkg, held, groups)
-        if text is None:
-            text = _first_closer(state, deployment_id, pkg, held)
-        if text is not None:
-            upgrade = _upgrade(deployment_id, pkg, text)
-            upgrades.append(upgrade)
-            groups.add(group_of(upgrade))
-            done.add((deployment_id, pkg))
-    return upgrades
+        text = state.releases[pkg][best[1]]["version"]
+        if state.releases[pkg][best[1]]["yanked"] is None and \
+                allows(ctx, plan_, deployment_id, pkg, best[1], text):
+            plan_.add(deployment_id, pkg, best[1], text)
 
 
-def check(state, day: int, slots: int, upgrades: list) -> None:
-    """Rules 3 and 4 of §1, counted in slots, for a plan of `day`. Raises 422 on any
-    breach."""
+def _complete(ctx: Ctx, plan_: Plan, listed: list) -> None:
+    """Rule 4: while slots remain, add the fewest-upgrade set that would close an exposure,
+    in the list's order, until no set closes any."""
+    changed = True
+    while changed and plan_.used < plan_.slots:
+        changed = False
+        for _, deployment_id, advisory_id, pkg in listed:
+            if plan_.used >= plan_.slots:
+                break
+            found = closing(ctx, plan_, deployment_id, advisory_id, pkg, fewest=True)
+            if found is not None:
+                for p, at, text in found:
+                    plan_.add(deployment_id, p, at, text)
+                changed = True
+
+
+def check(state, day: int, slots: int, upgrades: list) -> None:  # pylint: disable=too-many-locals
+    """Rules 3 and 4 of §1 as stage 3 has them, counted in slots, for a plan of `day`.
+    Raises 422 on any breach."""
     taken = slots_taken(upgrades)
     if taken > slots:
         raise invalid(f"a plan of {slots} slots takes {taken}")
-    done = set()
+    ctx = context(state, day)
+    built = Plan(slots, ctx)
     for upgrade in upgrades:
         deployment_id = upgrade["deployment_id"]
         pkg = (upgrade["ecosystem"], upgrade["package"])
@@ -552,12 +1038,22 @@ def check(state, day: int, slots: int, upgrades: list) -> None:
                           f"newer than {running}")
         if release["yanked"] is not None:
             raise invalid(f"{pkg[0]} {pkg[1]} {upgrade['version']} is yanked")
-        if (deployment_id, pkg) in done:
+        if pkg in built.moves.get(deployment_id, ()):
             raise invalid(f"{deployment_id} {pkg[0]} {pkg[1]} is upgraded twice")
-        done.add((deployment_id, pkg))
-    if taken < slots:
-        for (deployment_id, pkg), held in _pairs(state, day).items():
-            if (deployment_id, pkg) not in done and \
-                    _first_closer(state, deployment_id, pkg, held) is not None:
-                raise invalid(f"a plan leaves slots unused while {deployment_id} {pkg[0]} "
-                              f"{pkg[1]} could close an exposure")
+        built.add(deployment_id, pkg, versions.key(pkg[0], upgrade["version"]),
+                  upgrade["version"])
+    for deployment_id in sorted(built.moves):
+        problem = broken(ctx, deployment_id, built.moved(deployment_id))
+        if problem is not None:
+            holder, dep, _ = problem
+            raise invalid(f"on {deployment_id}, a requirement of {holder[0]} {holder[1]} on "
+                          f"{dep[1]} would not hold")
+    try:
+        if taken < slots:
+            for (deployment_id, pkg), held in _pairs(state, day).items():
+                for advisory_id in sorted(held):
+                    if closing(ctx, built, deployment_id, advisory_id, pkg) is not None:
+                        raise invalid(f"a plan leaves slots unused while {deployment_id} "
+                                      f"{pkg[0]} {pkg[1]} could close {advisory_id}")
+    finally:
+        state.plan_ctx = None
