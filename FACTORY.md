@@ -190,7 +190,18 @@ All three seats ran Claude Code on `claude-opus-5-5` at the model's default effo
 
 `usage.json` comes from `python -m harness usage`, run once per seat workspace and combined. It holds only model ids, token counts and times.
 
-**Express Lead adds the final token totals here from the regenerated `usage.json`.**
+Token totals by seat, from `harness usage` snapshots taken on 2026-12-19 at about 18:27 UTC. All seats used `claude-opus-5-5`, one session each:
+
+| Seat | Input | Cache write | Cache read | Output | First | Last (UTC) |
+|---|---|---|---|---|---|---|
+| Express Lead | 748 | 2,611,574 | 54,374,587 | 154,865 | 2026-12-16 19:07 | 2026-12-19 18:26 |
+| Express Author | 2,206 | 3,826,713 | 213,803,324 | 1,021,919 | 2026-12-17 11:09 | 2026-12-19 18:26 |
+| Express Reviewer | 844 | 2,786,605 | 72,313,629 | 259,114 | 2026-12-17 11:09 | 2026-12-19 18:26 |
+| **Total** | **3,798** | **9,224,892** | **340,491,540** | **1,435,898** | | |
+
+Two caveats about these figures:
+- Express Author's session log contains one blank line, at line 5925, which makes `harness usage` stop with a JSON error. Its figures were counted from a copy of that log with only the blank lines removed, passed with `--home`. Nothing else in the log was changed.
+- Express Lead's session started on 2026-12-16 and includes the room's setup and onboarding before Stage 1.
 
 **Elapsed time per stage**, from the room log (UTC), from the specification arriving in the room to Express Reviewer's acceptance of the implementation:
 
