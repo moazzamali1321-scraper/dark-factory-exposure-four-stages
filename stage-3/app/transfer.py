@@ -18,7 +18,10 @@ is kept in the log, survives a restart and travels in a version 3 export.
 An import never trusts the document's derived data. Every event passes the request
 validators and is replayed through `State.apply`, so it meets every state check a live
 request meets, plans included. The recomputed exposures and day must then match what the
-document says, or the import is refused and nothing changes.
+document says, or the import is refused and nothing changes. Exposures are compared as rows
+in any order, duplicates counted: closed exposures are listed in an order that depends on
+the process's hash seed (and, for a stage-1 document, on how stage 1 named packages), so
+their order carries no meaning.
 """
 from __future__ import annotations
 
@@ -141,7 +144,7 @@ def load(document) -> tuple[list, list, State]:
     recomputed = _exposures(state)
     if version == STAGE_1_VERSION:
         recomputed = _stage_1_exposures(recomputed)
-    if validate.canonical(body["exposures"]) != validate.canonical(recomputed):
+    if _rows(body["exposures"]) != _rows(recomputed):
         raise invalid("the document's exposures do not match its events")
     if version != VERSION:
         floor = {"type": "floor", "day": state.day}
@@ -149,6 +152,15 @@ def load(document) -> tuple[list, list, State]:
     if floor is not None:
         checked.insert(1, floor)
     return checked, _responses(body["responses"], state), state
+
+
+def _rows(exposures):
+    """Exposures with each part's rows as a sorted list of canonical texts: equal for the
+    same rows in any order, duplicates kept. Anything else is compared as it is."""
+    if not isinstance(exposures, dict):
+        return exposures
+    return {part: sorted(validate.canonical(row) for row in rows)
+            if isinstance(rows, list) else rows for part, rows in exposures.items()}
 
 
 def check_floor_event(event) -> dict:
