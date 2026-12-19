@@ -62,7 +62,13 @@ You need:
 6. **Start a stage.** Attach the stage's specification to a message addressed to Express Lead. From there the seats run the workflow in section 4. They post their decisions, findings and verdicts in Chat, and the full briefs, notes and reviews on the room's task board and as room files.
 7. **Branches and worktrees.** Express Lead creates one branch per stage (`stage-N-backend`), cut from `main`, in its own Git worktree. Express Author commits only there. The next stage starts as an unchanged copy of the previous stage folder, so earlier folders stay byte-identical. Every handoff shows `git diff <accepted commit> -- stage-<earlier>/` as empty.
 8. **Merging.** When Express Reviewer accepts a stage and Express Lead has verified it, the owner approves a fast-forward of `main`. Nothing is pushed until the owner says so.
-9. **Usage report.** At the end, run `python -m harness usage <workspace>` once per seat workspace (each seat has its own) and combine the results into `usage.json`.
+9. **Usage report.** At the end, run the guide's command once per seat workspace (each seat has its own), then combine the results into `usage.json`:
+
+   ```sh
+   python -m harness usage <WORKSPACE> --out <file>
+   ```
+
+   The command lists the sessions it counted. Leave out a session that touched the workspace but was not a seat's with `--exclude <session id>`.
 
 ## 3. Design decisions and what they cost
 
@@ -107,14 +113,14 @@ After Stage 4, the same loop (plan → plan review → fix → review → Lead v
 
 ## 5. Testing and verification
 
-**The band's own suites:** each stage's `tests/`, standard library `unittest`. Express Reviewer's final counts, on a clean archive on Windows with Python 3.13, load and browser tests included:
+**The band's own suites:** each stage's `tests/`, standard library `unittest`. Express Reviewer's final counts, each on a clean archive:
 
-| Stage | Tests passed |
-|---|---|
-| 1 | 41 |
-| 2 | 87 |
-| 3 | 112 |
-| 4 | 131 (at `0b447da`, unchanged since) |
+| Stage | Tests passed | Where |
+|---|---|---|
+| 1 | 41 | Windows, Python 3.13, load tests included, at `4ab9735` |
+| 2 | 87 | Windows, Python 3.13, load and browser tests included, at `4ab9735` |
+| 3 | 112 | Windows, Python 3.13, load and browser tests included, at `4ab9735` |
+| 4 | 131, with 7 browser tests skipped | Python 3.14, at `0b447da` (Stage 4 is unchanged since) |
 
 The suites cover:
 - every spec rule the brief lists;
@@ -125,8 +131,9 @@ The suites cover:
 - 50 requests in flight at the spec's data volume.
 
 **Express Reviewer's black-box probes**, against the running service:
-- **Stage 1:** 106, all passing except one miss that was the probe's own mistake;
-- **Stage 2:** 116 of 119 passed, and the 3 misses were errors in the probes;
+- **Stage 1:** 105 of 106, and the miss was the probe's own error;
+- **Stage 2:** 116 of 119, and the 3 misses were errors in the probes;
+- **Stage 3:** 156 of 156, at `5b26b03`;
 - **Stage 4:** 237 of 237.
 
 **Unseen planner seeds** (seeds Express Author never used), each with the simulator's rule audit passing:
@@ -203,11 +210,11 @@ Each case below is in the room log, with the seat that found it and what changed
 
 1. **A 5,000-digit `limit` returned 500 instead of 422.**
    - Express Reviewer found it while reviewing the Stage 3 brief: Python's `int()` refuses strings over 4,300 digits, and the service also reloaded its whole state on that error path.
-   - Its first fix, a 10-digit cap, was itself wrong, because leading zeros are valid (`as_of=000000000005`). It was withdrawn after the owner's parsing points.
+   - Express Reviewer's first suggested fix, a 10-digit cap on `as_of` and `limit`, was itself wrong, because leading zeros are valid (`as_of=000000000005`). The owner rejected it with parsing points, and Express Reviewer withdrew it.
    - Stages 3 and 4 now compare the digits as text before any conversion (`validate.bounded`), with tests. Stages 1 and 2 were already accepted and still have it (section 9).
 2. **The hash-seed import bug.**
    - Express Author found it while building Stage 4. When one scan closes several packages, the closed exposures are listed in an order set by Python's per-process hash seed. The importers compared that list in order, so an honest export was refused with 422 by a process with another seed, and a Stage 1 export was refused by Stage 2 even with the same seed.
-   - Express Reviewer reproduced it independently and said it had missed it in its Stage 1–3 reviews. The shipped sample tests never hit it.
+   - Express Reviewer reproduced it independently, including Stage 1 → 3 failing with the same seed, and said it had missed it in its Stage 1–3 reviews. The shipped sample tests never hit it.
    - Stage 4 was built with an order-free comparison. Stages 1–3 were fixed on `importer-fix` (`4ab9735`), with tests that fail on the old code and pass on the fix.
 3. **A reviewer amendment that misread finished code.**
    - Express Reviewer's Stage 3 brief amendment A4 assumed Stage 2 checked `/exposures`' `deployment_id` 404 first. Stage 2 checks it last.
@@ -233,7 +240,7 @@ Each case below is in the room log, with the seat that found it and what changed
 
 ## 9. Known limits
 
-- **Browser tests and `libnspr4`:** the dashboard's Playwright tests need the system library `libnspr4`. On our WSL host it is missing, so Chromium doesn't start and those tests error there. They pass on Windows, where Express Reviewer ran them.
+- **Browser tests and `libnspr4`:** the dashboard's Playwright tests need the system library `libnspr4`. On our WSL host it is missing, so Chromium doesn't start and those tests error there. Express Reviewer ran the Stage 2 and Stage 3 browser tests on Windows at `4ab9735`, and they passed. Stage 4's browser tests have not been run. They were skipped in Express Author's runs, and Express Reviewer did not run them.
 - **The adversarial load test inside the image:** run there with the test client sharing the container's 2 CPUs, Stage 4's `AdversarialLoad` misses its own internal 0.8 s check (one plan took 1.101 s). On the host it passes.
 - **pyflakes:** it was not run on Stage 4, because it isn't installed in our environment.
 - **No socket timeout:** the HTTP server sets none. Express Reviewer noted this in its Stage 1 review. It was left as is so that accepted commits didn't change.
