@@ -3,12 +3,12 @@
   "sessions": 3,
   "models": {
     "claude-opus-5-5": {
-      "input": 3798,
-      "cache_write": 9224892,
-      "cache_read": 340491540,
-      "output": 1435898,
+      "input": 4454,
+      "cache_write": 10997516,
+      "cache_read": 401037423,
+      "output": 1628154,
       "first": "2026-12-16T19:07:56.512Z",
-      "last": "2026-12-19T18:26:53.359Z",
+      "last": "2026-12-20T12:55:14.791Z",
       "sessions": 3
     }
   }

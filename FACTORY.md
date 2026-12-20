@@ -198,14 +198,14 @@ All three seats ran Claude Code on `claude-opus-5-5` at the model's default effo
 
 `usage.json` comes from `python -m harness usage`, run once per seat workspace and combined. It holds only model ids, token counts and times.
 
-Token totals by seat, from `harness usage` snapshots taken on 2026-12-19 at about 18:27 UTC. All seats used `claude-opus-5-5`, one session each:
+Token totals by seat, from `harness usage` snapshots taken on 2026-12-20 at about 12:55 UTC, after the dashboard redesign (#15), the burst re-time (#16) and the FACTORY.md correction (#17). All seats used `claude-opus-5-5`, one session each:
 
 | Seat | Input | Cache write | Cache read | Output | First | Last (UTC) |
 |---|---|---|---|---|---|---|
-| Express Lead | 748 | 2,611,574 | 54,374,587 | 154,865 | 2026-12-16 19:07 | 2026-12-19 18:26 |
-| Express Author | 2,206 | 3,826,713 | 213,803,324 | 1,021,919 | 2026-12-17 11:09 | 2026-12-19 18:26 |
-| Express Reviewer | 844 | 2,786,605 | 72,313,629 | 259,114 | 2026-12-17 11:09 | 2026-12-19 18:26 |
-| **Total** | **3,798** | **9,224,892** | **340,491,540** | **1,435,898** | | |
+| Express Lead | 942 | 3,266,990 | 72,172,809 | 197,011 | 2026-12-16 19:07 | 2026-12-20 12:55 |
+| Express Author | 2,514 | 4,335,569 | 241,960,976 | 1,139,736 | 2026-12-17 11:09 | 2026-12-20 12:44 |
+| Express Reviewer | 998 | 3,394,957 | 86,903,638 | 291,407 | 2026-12-17 11:09 | 2026-12-20 12:44 |
+| **Total** | **4,454** | **10,997,516** | **401,037,423** | **1,628,154** | | |
 
 Two caveats about these figures:
 - Express Author's session log contains one blank line, at line 5925, which makes `harness usage` stop with a JSON error. Its figures were counted from a copy of that log with only the blank lines removed, passed with `--home`. Nothing else in the log was changed.
