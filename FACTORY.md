@@ -178,11 +178,19 @@ Each figure is the slowest request of 50 in flight, including a worst-case plan.
 | 4, first version | Docker, Python 3.12 | 0.931 / 0.998 / 0.999 / **1.242** / **1.082** s, over the spec's 1 s in 2 of 5 runs |
 | 4, after one round of optimisation | Docker, Python 3.12 | 1.117 / 1.092 / 0.983 / 1.032 / 0.992 s, still over |
 | 4, Python 3.14 only | Docker | 0.829 / 0.969 / **1.040** / 0.829 / 0.948 s, still over |
-| 4, final (3.14, plus precomputed late-scan totals and planner inputs) | Docker | Stage 4 burst 0.865 / 0.757 / 0.770 / 0.832 / 0.705 s; adversarial 0.800–0.877 s; normal 0.566–0.717 s |
+| 4, final (3.14, plus precomputed late-scan totals and planner inputs), at acceptance | Docker, Express Author, 5 runs each | Stage 4 burst 0.865 / 0.757 / 0.770 / 0.832 / 0.705 s; adversarial 0.800–0.877 s; normal 0.566–0.717 s |
+| 4, accepted code (`e503103`), re-timed after acceptance (#16) | Docker, Express Reviewer, 20 adversarial runs | median 0.791 s, max **1.282** s; over the spec's 1 s in 3 of 20 runs (1.030, 1.132, 1.282 s); `POST /plans` median 0.737 s, max 1.269 s; 0 non-2xx |
+| 4 with the dashboard redesign (`b939ceb`), same re-time, alternating with the row above (#16) | Docker, Express Reviewer, 20 adversarial runs | median 0.794 s, max **1.001** s; over 1 s in 1 of 20 runs; `POST /plans` median 0.743 s, max 0.940 s; 0 non-2xx |
 
 Our own 0.8 s target was set in the Stage 2 design review. The owner waived it for Stage 3, after the measurements below showed the laptop, not the code, was the cause. For Stage 4, Express Lead ruled that only the spec's 1 s is a hard limit. Stage 4's `world_4` scores were the same before and after the speed work.
 
-**Spikes and margin.** The final Stage 4 margin under 1 s is about 0.13 s. The normal burst spiked once to 1.473 s, and in a re-run of 8 one run reached 0.943 s. Each spike came with an import about twice as slow as usual, which we read as the host stalling. Express Reviewer did not re-time the Stage 4 burst, so these are Express Author's figures.
+**Spikes and margin.** At acceptance, Express Author's 5-run figures above left about 0.13 s under 1 s. The normal burst spiked once to 1.473 s, and in a re-run of 8 one run reached 0.943 s. Each of those spikes came with an import about twice as slow as usual, which we read as the host stalling.
+
+**The independent re-time (#16).** Express Reviewer later re-timed the Stage 4 adversarial burst: 40 Docker runs, strictly alternating `e503103` and `b939ceb`, a fresh container per run (`--cpus 2 --memory 3g`, `python:3.14-slim` pinned by digest), a 30 s cooldown between runs, and the laptop on AC power before and after (battery status 2). Details: room file `burst-16-retime.md`. It gives two separate results:
+- **Accepted Stage 4 (`e503103`):** Stage 4 does not always stay under 1 s in the heavy burst on this laptop. 3 of 20 runs went over (1.030, 1.132 and 1.282 s), and each of them coincided with a slow `POST /plans` (0.964–1.269 s). The 0.13 s margin above held only in the 5 runs at acceptance.
+- **The dashboard redesign (`b939ceb`):** no regression. The median was 0.794 s against 0.791 s, with 1 run of 20 over 1 s (1.001 s). The two images differ only in the dashboard page, which the burst never requests.
+
+**Dashboard redesign (#15).** After Stage 4, the operations dashboard at `/dashboard` was redesigned in stages 2 and 4 only (one shared page: KPI cards, inline-SVG charts, deployment cards, an upgrade queue), keeping every spec testid and the CSP. It was reviewed in #15 and merged at `b939ceb`. Stages 1 and 3 were not changed.
 
 ## 7. Model usage and cost
 
@@ -236,7 +244,7 @@ Each case below is in the room log, with the seat that found it and what changed
 5. **The Stage 4 burst over the spec's 1 s.**
    - Express Author reported it before handing off (1.242 s and 1.082 s), then profiled it after one round of optimisation didn't fix it.
    - Express Lead ruled: Python 3.14 first, then precomputed late-scan totals and pre-built planner inputs, keeping planner results identical and the burst unchanged.
-   - Final runs: 0.705–0.865 s.
+   - Final runs at acceptance: 0.705–0.865 s. A later 20-run re-time of the same code (#16) still went over 1 s in 3 runs (section 6).
 6. **The Lead's own mistakes, caught and corrected in the open.**
    - Express Lead sent a report meant for the owner to Express Reviewer, and re-sent it to the owner saying so ("I sent this to Express Reviewer by mistake").
    - Express Lead's first final harness attempt on stages 2–4 failed because its own script ran from the wrong folder. It said so, fixed the script and re-ran.
@@ -251,7 +259,7 @@ Each case below is in the room log, with the seat that found it and what changed
 
 ## 9. Known limits
 
-- **Browser tests and `libnspr4`:** the dashboard's Playwright tests need the system library `libnspr4`. On our WSL host it is missing, so Chromium doesn't start and those tests error there. Express Reviewer ran the Stage 2 and Stage 3 browser tests on Windows at `4ab9735`, and they passed. Stage 4's browser tests have not been run. They were skipped in Express Author's runs, and Express Reviewer did not run them.
+- **Browser tests and `libnspr4`:** the dashboard's Playwright tests need the system library `libnspr4`. On our WSL host it is missing, so Chromium doesn't start and those tests error there. Express Reviewer ran the Stage 2 and Stage 3 browser tests on Windows at `4ab9735`, and they passed. Stage 4's browser tests were first run on Windows for the dashboard redesign (#15, `b939ceb`), by Express Author and Express Reviewer, and passed.
 - **The adversarial load test inside the image:** run there with the test client sharing the container's 2 CPUs, Stage 4's `AdversarialLoad` misses its own internal 0.8 s check (one plan took 1.101 s). On the host it passes.
 - **pyflakes:** it was not run on Stage 4, because it isn't installed in our environment.
 - **No socket timeout:** the HTTP server sets none. Express Reviewer noted this in its Stage 1 review. It was left as is so that accepted commits didn't change.
